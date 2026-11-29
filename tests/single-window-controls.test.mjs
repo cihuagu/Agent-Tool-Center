@@ -578,23 +578,29 @@ internal static class Probe {
         string longId = "SIMULATED_" + new string('x', 140);
         var palette = form.GetType().GetMethod("ApplyPalette", Private);
         Panel card = Field<Panel>(form, "callCard");
+        MethodInfo layout = form.GetType().GetMethod("LayoutSummaryIn", Private);
         foreach (int dpi in new int[] { 96, 144, 192 }) {
             SetDpi(form, dpi);
+            foreach (int viewportWidth in new int[] { 1600, 800 })
             foreach (string value in new string[] { regularId, longId }) {
                 second["callId"] = value;
                 Apply(form, snapshot);
+                layout.Invoke(form, new object[] { new Rectangle(0, 0, viewportWidth, 1080) });
                 Label idLabel = Field<Label>(form, "capabilities"), time = Field<Label>(form, "callTime");
-                Check(idLabel.Text == value && time.Text.Length == 8 &&
+                Size idText = TextRenderer.MeasureText(value, idLabel.Font, new Size(idLabel.Width, Int32.MaxValue),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
+                Check(form.Width <= viewportWidth && idLabel.Text == value && idText.Height <= idLabel.Height &&
+                    card.ClientRectangle.Contains(idLabel.Bounds) && copy.Enabled && time.Text.Length == 8 &&
                     card.ClientRectangle.Contains(copy.Bounds) && card.ClientRectangle.Contains(time.Bounds) &&
                     !idLabel.Bounds.IntersectsWith(copy.Bounds) && !idLabel.Bounds.IntersectsWith(time.Bounds) &&
-                    !copy.Bounds.IntersectsWith(time.Bounds), "full ID, copy and time fit without overlap at " + dpi);
-                if (value == regularId) {
+                    !copy.Bounds.IntersectsWith(time.Bounds), "full ID, copy and time fit at " + dpi + " DPI, width " + viewportWidth);
+                if (value == regularId && viewportWidth == 1600) {
                     Check(copy.Left > idLabel.Right && copy.Top <= idLabel.Top && copy.Bottom >= idLabel.Bottom,
                         "regular ID shares its row with copy at " + dpi);
                     Check(form.ClientSize.Height * 96 / dpi < 330, "typical compact height below 330 logical pixels");
                     if (dpi == 192)
                         Check(form.Height < 700, "200% compact fixture outer height is below 700 physical pixels");
-                } else {
+                } else if (value == longId) {
                     Check(idLabel.Height > idLabel.Font.Height * 2, "long ID wraps at " + dpi);
                 }
                 foreach (string caption in new string[] { copy.Text, L("Busy · Retry", "剪贴板忙 · 重试") }) {
