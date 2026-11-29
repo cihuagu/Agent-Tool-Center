@@ -59,7 +59,7 @@ permission or replace host approvals.
 | --- | --- | --- |
 | Local demo | Node 22+ | Two fixed local readers; no host connection. |
 | Six-tool stdio advisor | Node 22+ and locked npm dependencies | Bounded session catalog, compare, select, status, and adoption reports. |
-| Current desktop chat | Supported persistent `node_repl`, trustworthy host UUID, dependencies | Explicit project client; saved mode for the current chat. |
+| Current desktop chat | Persistent `node_repl`, trustworthy host UUID, locked dependencies | Explicit project MCP client and saved chat mode. Ordinary Node uses stdio; a host without `process` uses the SDK's in-memory transport. The in-memory path does not open a single-chat native window. |
 | Single-chat / resident windows | Windows, existing .NET Framework WinForms compiler; supported source for real activity | Experimental read-only English/Chinese display; no native macOS/Linux GUI. |
 | JSON Hook maintenance | Explicit target, reviewed plan, supported host trust; Windows for apply | Install/update/remove/rollback plans, protected backups, drift checks and receipts. |
 | Optional loopback panel | Node + dependencies; `npm run dev` | Separate controlled Git/Node example executor at `127.0.0.1:4173`. |
@@ -110,8 +110,9 @@ Windows checkout entrypoints:
 
 Codex launchers require a separately installed, authenticated Codex CLI;
 Windows chat launchers require `codex.cmd` on PATH. Setup does not install Codex
-or .NET. The resident manager displays Hook metadata, not a global six-tool
-service. Opening it alone does not connect every chat.
+or .NET. The resident manager displays Hook metadata and separate local
+self-reported bridge status; it is not a global six-tool service. Opening it
+alone does not connect every chat.
 
 Preview supported Hooks without installing them:
 

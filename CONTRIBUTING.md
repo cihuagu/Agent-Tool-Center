@@ -22,4 +22,6 @@ Full MCPHub integration is optional and requires a separately prepared, fixed-ve
 
 ## Submitting changes
 
+Use the [contribution checklist](docs/CONTRIBUTOR-CHECKLIST.md) to review tracked and untracked files, locate existing checks, and report what you actually verified.
+
 Keep changes focused and explain their purpose, impact, and actual verification results. Preserve strict runtime allowlists and identify the sources and licenses of added code and dependencies. Do not include real acceptance logs, credentials, or private session traces in pull requests.

@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(new URL("../package.json", import.meta.url));
 const entry = fileURLToPath(new URL("../src/capability-mcp.mjs", import.meta.url));
@@ -63,12 +63,13 @@ async function stopOwned(pid, close) {
   }
 }
 
-async function sdkSession(t) {
+async function sdkSession(t, { args = [entry], env } = {}) {
   const { Client } = require("@modelcontextprotocol/sdk-v1/client/index.js");
   const { StdioClientTransport } = require("@modelcontextprotocol/sdk-v1/client/stdio.js");
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [entry],
+    args,
+    env: { ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}), ...env },
     cwd,
     stderr: "pipe"
   });
@@ -97,9 +98,282 @@ function resultData(result) {
   return result.structuredContent;
 }
 
+test('actual SDK custom show request is scoped, strict, and retains catalog/comparison without a seventh tool', async t => {
+  const { client } = await sdkSession(t);
+  const { ResultSchema } = require('@modelcontextprotocol/sdk-v1/types.js');
+  resultData(await client.callTool({ name: 'refresh_capabilities', arguments: { capabilities: [externalCapability()] } }));
+  const before = resultData(await client.callTool({ name: 'list_capabilities', arguments: {} }));
+  const comparison = resultData(await client.callTool({ name: 'compare_capabilities', arguments: readyFiles }));
+  const show = () => client.request({ method: 'atc/status-window/show', params: {} }, ResultSchema);
+  assert.deepEqual(await show(), { shown: false }, 'no scoped owned window exists in this fixture');
+  assert.deepEqual(await Promise.all([show(), show()]), [{ shown: false }, { shown: false }]);
+  for (const params of [null, { target: 'other' }, { path: 'PRIVATE' }, { _meta: {} }]) {
+    await assert.rejects(client.request({ method: 'atc/status-window/show', params }, ResultSchema, { timeout: 1000 }));
+  }
+  await assert.rejects(client.request({ method: 'atc/status-window/unknown', params: {} }, ResultSchema));
+  await client.ping();
+  assert.deepEqual(resultData(await client.callTool({ name: 'list_capabilities', arguments: {} })), before);
+  const selected = resultData(await client.callTool({ name: 'select_capability', arguments: {
+    comparisonId: comparison.comparisonId, candidateId: comparison.candidates[0].candidateId,
+    reason: 'agent_auto'
+  } }));
+  assert.ok(selected.selection);
+  assert.deepEqual((await client.listTools()).tools.map(tool => tool.name).sort(), toolNames);
+});
+
 async function call(client, name, args) {
   return resultData(await bounded(client.callTool({ name, arguments: args })));
 }
+
+test('review: actual SDK cancellation and timeout abort the server owned show operation', async t => {
+  const scratch = await mkdtemp(path.join(cwd, '.cache', 'sdk-show-cancel-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const capture = path.join(scratch, 'events.jsonl');
+  const windowUrl = new URL('../src/status-window.mjs', import.meta.url).href;
+  const wrapper = `
+    import { createStatusWindowSession as original } from ${JSON.stringify(windowUrl)};
+    import { appendFileSync } from 'node:fs';
+    const record = event => appendFileSync(${JSON.stringify(capture)}, JSON.stringify(event)+'\\n');
+    export function createStatusWindowSession(options) {
+      let count=0;
+      const session=original({ ...options,
+        preferenceDirectory:${JSON.stringify(path.join(scratch, 'preferences'))},
+        statusRefreshIntervalMs:0,
+        createObserver:()=>({async start(){},async stop(){},getStatus:()=>({})}),
+        rendererFactory:({signal})=>new Promise(resolve=>{
+          const id=++count; record({id,event:'factory'});
+          signal?.addEventListener('abort',()=>record({id,event:'aborted'}),{once:true});
+          setTimeout(()=>resolve({shown:Promise.resolve(true),
+            write(){record({id,event:'write'});},
+            async close(){record({id,event:'close'});}
+          }),500);
+        })
+      });
+      // SIMULATED hidden startup; explicit requests use the original session operation.
+      return {...session,start:async()=>({shown:false})};
+    }
+  `;
+  const loader = `export function resolve(specifier,context,next) {
+    if(context.parentURL===${JSON.stringify(pathToFileURL(entry).href)} && specifier==='./status-window.mjs')
+      return {url:${JSON.stringify('data:text/javascript,' + encodeURIComponent(wrapper))},shortCircuit:true};
+    return next(specifier,context);
+  }`;
+  const preload = path.join(scratch, 'preload.mjs');
+  await writeFile(preload, `import {register} from 'node:module'; register(${JSON.stringify('data:text/javascript,' + encodeURIComponent(loader))},import.meta.url);`);
+  const { client } = await sdkSession(t, { args: ['--import', pathToFileURL(preload).href, entry],
+    env: { ATC_STATUS_WINDOW:'1', ATC_STATUS_THREAD_ID:'12345678-1234-1234-1234-000000000001' } });
+  const { ResultSchema } = require('@modelcontextprotocol/sdk-v1/types.js');
+  const events = async () => {
+    try { return (await readFile(capture,'utf8')).trim().split('\n').map(JSON.parse); }
+    catch (error) { if(error.code==='ENOENT') return []; throw error; }
+  };
+  const waitFor = async predicate => {
+    const deadline=Date.now()+1800;
+    while(!predicate(await events())) {
+      assert.ok(Date.now()<deadline, 'server must acknowledge cancellation and reap its late renderer');
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+  };
+  for (const [index, mode] of ['cancel','timeout'].entries()) {
+    const id=index+1, abort=new AbortController();
+    const request=client.request({method:'atc/status-window/show',params:{}},ResultSchema,
+      {signal:abort.signal,timeout:mode==='timeout'?200:1500});
+    const rejected=assert.rejects(request);
+    await waitFor(rows=>rows.some(row=>row.id===id && row.event==='factory'));
+    if(mode==='cancel') abort.abort();
+    await rejected;
+    await waitFor(rows=>rows.some(row=>row.id===id && row.event==='aborted'));
+    await waitFor(rows=>rows.some(row=>row.id===id && row.event==='close'));
+    assert.equal((await events()).some(row=>row.id===id && row.event==='write'),false);
+    await client.ping();
+    resultData(await client.callTool({name:'list_capabilities',arguments:{}}));
+  }
+});
+
+test('optional bridge notifications preserve six-tool protocol and never echo raw metadata', async t => {
+  const raw = rawSession(t);
+  await raw.initialize();
+  const before = (await raw.request('tools/list', {})).result;
+  const at = new Date().toISOString();
+  const report = { threadId: randomUUID(), instanceId: randomUUID(), sequence: 1,
+    startedAt: at, sentAt: at, state: 'responsive', lastConfirmedAt: at,
+    referenceState: 'unverified', lastReferenceAt: null };
+  for (const params of [report, { ...report, raw: 'UNTRUSTED_CAPABILITY_PAYLOAD' },
+    { ...report, threadId: report.threadId + '\n' }, { ...report, sequence: 0 }]) {
+    raw.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/atc/bridge', params }) + '\n');
+  }
+  assert.deepEqual((await raw.request('tools/list', {})).result, before);
+  assert.deepEqual(before.tools.map(tool => tool.name).sort(), toolNames);
+  resultData((await raw.request('tools/call', { name: 'list_capabilities', arguments: {} })).result);
+  raw.child.stdin.end();
+  assert.equal((await bounded(raw.exited)).code, 0);
+  raw.assertProtocolOnly();
+});
+
+test("SDK bridge notification reaches the original single-window projection", { timeout: 10000 }, async t => {
+  const cache = path.join(cwd, ".cache");
+  await mkdir(cache, { recursive: true });
+  const scratch = await mkdtemp(path.join(cache, "sdk-bridge-test-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const capture = path.join(scratch, "projected.json");
+  const currentCapture = path.join(scratch, 'current.json');
+  const preload = path.join(scratch, "inject-window.mjs");
+  const windowUrl = new URL("../src/status-window.mjs", import.meta.url).href;
+  // Redirect only the entry's optional window import. The fallback, SDK and
+  // original window/projection stay unmodified; no native UI or Codex reads.
+  const wrapper = `
+    import { createStatusWindow as original, createStatusWindowSession as originalSession } from ${JSON.stringify(windowUrl)};
+    import { writeFileSync } from 'node:fs';
+    let simulatedCloses = 0;
+    function settings(options) {
+      return { ...options, statusRefreshIntervalMs: 0,
+        preferenceDirectory: ${JSON.stringify(path.join(scratch, 'preferences'))},
+        rendererFactory: async ({ onUserClose }) => ({
+          shown: Promise.resolve(true), // SIMULATED actual-display ACK; no native UI or host reads.
+          write(snapshot) {
+            // Capture only the original projection's safe bridge metadata.
+            writeFileSync(${JSON.stringify(capture)}, JSON.stringify(snapshot.bridge ?? null));
+            writeFileSync(${JSON.stringify(currentCapture)}, JSON.stringify(snapshot.current ?? null));
+            if ((snapshot.current?.state === 'running' && simulatedCloses === 0) ||
+                (snapshot.current?.state === 'waiting' && simulatedCloses === 1)) {
+              simulatedCloses++; queueMicrotask(onUserClose); // SIMULATED user-close pipe delivery.
+            }
+          },
+          close() {}
+        }),
+        createObserver: () => ({
+          async start() {}, async stop() {},
+          getStatus: () => ({ state: 'unconnected' })
+        })
+      };
+    }
+    export function createStatusWindow(options) { return original(settings(options)); }
+    export function createStatusWindowSession(options) { return originalSession(settings(options)); }
+  `;
+  const loader = `
+    export function resolve(specifier, context, nextResolve) {
+      if (context.parentURL === ${JSON.stringify(pathToFileURL(entry).href)} &&
+          specifier === './status-window.mjs') {
+        return { url: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(wrapper)}`)}, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    }
+  `;
+  await writeFile(preload, `
+    import { register } from 'node:module';
+    register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(loader)}`)}, import.meta.url);
+  `);
+  const threadId = randomUUID(); // Synthetic test scope, never a real chat binding.
+  const { client, transport } = await sdkSession(t, {
+    args: ["--import", pathToFileURL(preload).href, entry],
+    env: { ATC_STATUS_WINDOW: "1", ATC_STATUS_THREAD_ID: threadId }
+  });
+  let stderr = "";
+  transport.stderr.setEncoding("utf8");
+  transport.stderr.on("data", chunk => { stderr += chunk; });
+  const marker = "UNTRUSTED_CAPABILITY_PAYLOAD";
+  const projected = async () => JSON.parse(await readFile(capture, "utf8"));
+  async function barrier() {
+    // SDK queues notification handlers before the following request handler;
+    // synchronous renderer capture is complete before this real response.
+    const listed = await bounded(client.listTools());
+    assert.deepEqual(listed.tools.map(tool => tool.name).sort(), toolNames);
+    for (const tool of listed.tools) assert.equal(tool.inputSchema.additionalProperties, false);
+    assert.ok(!JSON.stringify(listed).includes(marker));
+  }
+  // Scoped startup now performs serialized preference I/O before rendering.
+  for (let i = 0; i < 100; i++) {
+    try { await readFile(capture); break; } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  await barrier();
+  assert.equal(await projected(), null);
+  const at = new Date().toISOString();
+  const report = { threadId, instanceId: randomUUID(), sequence: 1,
+    startedAt: at, sentAt: at, state: "responsive", lastConfirmedAt: at,
+    referenceState: "unverified", lastReferenceAt: null };
+  async function rejectMessages(expected) {
+    // Use a state-changing, higher sequence report so rejection after delivery
+    // cannot pass merely because the projection deduplicated the input.
+    const params = { ...report, sequence: 2, state: "ended" };
+    const envelope = { jsonrpc: "2.0", method: "notifications/atc/bridge", params };
+    for (const message of [
+      { ...envelope, extra: marker },
+      ...["1.0", "", null, 2].map(jsonrpc => ({ ...envelope, jsonrpc })),
+      { method: envelope.method, params },
+      { ...envelope, method: "notifications/atc/other" },
+      ...[
+        { ...params, raw: marker }, { ...params, threadId: threadId + "\n" },
+        { ...params, threadId: randomUUID() }, { ...params, sequence: 0 },
+        { ...params, state: marker }, null, [],
+        { ...params, raw: marker.repeat(1024) }
+      ].map(params => ({ ...envelope, params }))
+    ]) {
+      // Real SDK transport serializes adversarial envelopes too; server-side
+      // SDK validation and the actual fallback/projection must reject them.
+      await transport.send(message);
+      await barrier();
+      assert.deepEqual(await projected(), expected, "rejected notification must not change projection");
+    }
+  }
+  try {
+    await rejectMessages(null);
+    await client.notification({ method: "notifications/atc/bridge", params: report });
+    await barrier();
+    const received = await projected();
+    assert.equal(received?.state ?? "unknown", "responsive",
+      "genuine SDK notification must update the original single-window projection");
+    assert.deepEqual(received, { state: "responsive", lastConfirmedAt: at,
+      referenceState: "unverified", lastReferenceAt: null });
+    await rejectMessages(received);
+    await call(client, "list_capabilities", {});
+    const { ResultSchema } = require('@modelcontextprotocol/sdk-v1/types.js');
+    const compared = await call(client, 'compare_capabilities', readyFiles);
+    const chosen = selectionOf(compared);
+    await call(client, 'report_task_status', { selectionId: chosen.selectionId, state: 'running', reason: 'none' });
+    const pref = path.join(scratch, 'preferences', `${threadId}.json`);
+    for (let i = 0; i < 100 && !JSON.parse(await readFile(pref)).hidden; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(JSON.parse(await readFile(pref)).hidden, true, 'SIMULATED user-close is persisted by actual server');
+    const hiddenBytes = await readFile(pref, 'utf8');
+    for (const params of [{ target: randomUUID() }, { path: marker }, { _meta: {} }]) {
+      await assert.rejects(client.request({ method: 'atc/status-window/show', params }, ResultSchema));
+      assert.equal(await readFile(pref, 'utf8'), hiddenBytes, 'invalid custom requests have no preference effect');
+    }
+    const retainedCatalog = await call(client, 'list_capabilities', {});
+    await client.ping();
+    assert.deepEqual(await client.request({ method: 'atc/status-window/show', params: {} }, ResultSchema),
+      { shown: true }, 'SIMULATED renderer ACK survives the actual scoped SDK/server request path');
+    assert.deepEqual(await projected(), received, 'explicit show retains the existing projection');
+    assert.equal(JSON.parse(await readFile(currentCapture)).selectionId, chosen.selectionId);
+    assert.equal(JSON.parse(await readFile(currentCapture)).state, 'running');
+    assert.deepEqual(await call(client, 'list_capabilities', {}), retainedCatalog);
+    await call(client, 'report_task_status', { selectionId: chosen.selectionId, state: 'waiting', reason: 'awaiting_tool' });
+    for (let i = 0; i < 100 && !JSON.parse(await readFile(pref)).hidden; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(JSON.parse(await readFile(pref)).hidden, true);
+    await client.close();
+    await rm(capture); await rm(currentCapture);
+    const second = await sdkSession(t, {
+      args: ['--import', pathToFileURL(preload).href, entry],
+      env: { ATC_STATUS_WINDOW: '1', ATC_STATUS_THREAD_ID: threadId }
+    });
+    try {
+      await second.client.ping();
+      await call(second.client, 'list_capabilities', {});
+      assert.equal(JSON.parse(await readFile(pref)).hidden, true);
+      await assert.rejects(readFile(capture), { code: 'ENOENT' }, 'same-chat reconnect must not render automatically');
+      assert.deepEqual(await second.client.request({ method: 'atc/status-window/show', params: {} }, ResultSchema),
+        { shown: true });
+    } finally { await second.client.close(); }
+  } finally {
+    await client.close();
+    assert.equal(stderr, "", "notification metadata must not leak to stderr");
+    assert.ok(!(await readFile(capture, "utf8")).includes(marker));
+  }
+});
 
 function candidate(comparison, capabilityId) {
   const found = comparison.candidates.find(item => item.capabilityId === capabilityId);
@@ -331,6 +605,13 @@ test("official SDK lists exactly six strict tools and completes compare, replace
   assert.equal(report.evidenceCallId, reportArgs.evidenceCallId);
   assert.equal(report.quality, "not_assessed");
   assert.equal(report.verification, "agent_reported");
+  assert.deepEqual(await call(client, "report_capability_use", reportArgs), reported);
+  const feedbackArgs = { selectionId: report.selectionId,
+    feedback: { reportId: report.reportId, verdict: "does_not_meet", artifactSha256: "ab".repeat(32) } };
+  const feedbackReceipt = await call(client, "report_capability_use", feedbackArgs);
+  assert.deepEqual(feedbackReceipt.report, report);
+  assert.equal(feedbackReceipt.feedback.verification, "agent_reported_user_feedback");
+  assert.deepEqual(await call(client, "report_capability_use", feedbackArgs), feedbackReceipt);
   assert.deepEqual(await call(client, "report_capability_use", reportArgs), reported);
   await rejected(client, "report_capability_use", { ...reportArgs, outcome: "failed" });
   await client.close();
@@ -671,6 +952,7 @@ test("unresolvable SDK exits with fixed stderr and creates no installation", { t
   await writeFile(path.join(unavailable, "package.json"), '{"exports":{}}');
   await Promise.all([
     copyFile(entry, path.join(source, "capability-mcp.mjs")),
+    copyFile(path.join(cwd, "src", "capability-transport.mjs"), path.join(source, "capability-transport.mjs")),
     copyFile(path.join(cwd, "src", "capability-advisor.mjs"),
       path.join(source, "capability-advisor.mjs")),
     copyFile(path.join(cwd, "src", "capabilities.json"),
@@ -692,7 +974,7 @@ test("unresolvable SDK exits with fixed stderr and creates no installation", { t
   assert.deepEqual((await readdir(scratch)).sort(), ["node_modules", "src"], "no installer files were created");
   assert.deepEqual(await readdir(unavailable), ["package.json"], "unavailable fixture was not installed over");
   assert.deepEqual((await readdir(source)).sort(),
-    ["capabilities.json", "capability-advisor.mjs", "capability-mcp.mjs"]);
+    ["capabilities.json", "capability-advisor.mjs", "capability-mcp.mjs", "capability-transport.mjs"]);
 });
 
 for (const staleCache of [false, true]) test(`isolated project uses root SDK ${staleCache ? "with an unresolvable old cache" : "without an SDK cache"}`, { timeout: 10000 }, async t => {
@@ -708,6 +990,7 @@ for (const staleCache of [false, true]) test(`isolated project uses root SDK ${s
   await symlink(path.join(cwd, "node_modules"), path.join(scratch, "node_modules"), "junction");
   await Promise.all([
     copyFile(entry, path.join(source, "capability-mcp.mjs")),
+    copyFile(path.join(cwd, "src", "capability-transport.mjs"), path.join(source, "capability-transport.mjs")),
     copyFile(path.join(cwd, "src", "capability-advisor.mjs"), path.join(source, "capability-advisor.mjs")),
     copyFile(path.join(cwd, "src", "capabilities.json"), path.join(source, "capabilities.json")),
     copyFile(path.join(cwd, "package.json"), path.join(scratch, "package.json"))
@@ -784,4 +1067,54 @@ test("official SDK supports agent_method Skills without converting their identit
   assert.equal(reported.report.outcome, "succeeded");
   assert.equal(reported.report.verification, "agent_reported");
   assert.deepEqual(await call(client, "list_capabilities", {}), snapshot);
+});
+
+test('stdio initialization advertises task-start routing', async t => {
+  const {client}=await sdkSession(t);
+  const {CAPABILITY_SERVER_INSTRUCTIONS}=await import('../src/capability-advisor.mjs');
+  const filtered=resultData(await client.callTool({name:'list_capabilities',arguments:{taskType:'file_read',limit:1}}));
+  assert.equal(filtered.capabilities.length,1);
+  assert.ok(filtered.capabilities[0].taskTypes.includes('file_read'));
+  assert.equal((await client.callTool({name:'list_capabilities',arguments:{taskType:'../bad'}})).isError,true);
+  assert.equal(typeof client.getInstructions(), 'string');
+  assert.equal(client.getInstructions(), CAPABILITY_SERVER_INSTRUCTIONS);
+  assert.match(client.getInstructions(), /第一次真实业务操作前/u);
+  assert.match(client.getInstructions(), /普通的用户可见聊天消息/u);
+  const { tools } = await client.listTools();
+  for (const name of ['compare_capabilities', 'select_capability']) {
+    const tool = tools.find(item => item.name === name);
+    assert.match(tool.description, /普通的用户可见聊天消息/u);
+    assert.match(tool.description, /selection\.explanation/u);
+  }
+  const compared = await call(client, 'compare_capabilities', readyFiles);
+  assert.deepEqual(compared.coverage, { matchingCount: 2, comparedMatchingCount: 2, omittedCapabilityIds: [] });
+  assert.match(compared.selection.explanation, /^采用「本地 CLI」。.*目录优先值/u);
+});
+
+test('stdio routing contract requires the exact selected name even after fallback re-comparison', async t => {
+  const { client } = await sdkSession(t);
+  const instructions = client.getInstructions();
+  assert.match(instructions, /多个候选.*换选.*旧入口失败而重新比较/u);
+  assert.match(instructions, /第一次真实业务操作前.*必须逐字包含.*完整 candidate\.name 或精确 capabilityId/u);
+  assert.match(instructions, /“桌面工具”等泛称不符合要求/u);
+  assert.match(instructions, /已观察到旧入口失败/u);
+  assert.match(instructions, /首次调用备用入口前/u);
+  const { tools } = await client.listTools();
+  for (const name of ['compare_capabilities', 'select_capability']) {
+    assert.match(tools.find(tool => tool.name === name).description,
+      /完整 candidate\.name 或精确 capabilityId/u);
+  }
+});
+
+test('ordinary one-file reads are discoverable from the advertised list tool before opening the file', async t => {
+  const { client } = await sdkSession(t);
+  const { tools } = await client.listTools();
+  const discovery = tools.find(tool => tool.name === 'list_capabilities');
+  for (const guidance of [client.getInstructions(), discovery.description]) {
+    assert.match(guidance, /单个文件.*file_read.*首次读取前/u);
+  }
+  for (const guidance of [client.getInstructions(), discovery.description,
+    tools.find(tool => tool.name === 'compare_capabilities').description]) {
+    assert.match(guidance, /\.xlsx.*file_read.*requiredTaskTypes.*xlsx_sheet_read/u);
+  }
 });

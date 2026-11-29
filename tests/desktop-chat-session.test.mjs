@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDesktopChatSession } from "../src/desktop-chat-session.mjs";
+import { createStatusWindow } from '../src/status-window.mjs';
 
 const CACHE = fileURLToPath(new URL("../.cache/", import.meta.url));
 const THREAD = "18610d20-1848-4d5c-9a60-a479b8e7ebcc";
@@ -17,6 +18,57 @@ const binding = threadId => ({
   threadId, bindingSource: "host_tool_context", controlLevel: "advice_only"
 });
 
+test('local explicit show coalesces strict SDK request and never reconnects; validates ACK and closed fence', async () => {
+  const f = fixture();
+  try {
+    assert.equal(typeof f.session.showStatusWindow, 'function', 'local explicit show exists');
+    const gate = deferred(); let requests = 0;
+    f.client.request = async (request, schema) => {
+      requests++; assert.deepEqual(request, { method: 'atc/status-window/show', params: {} });
+      assert.ok(schema); return gate.promise;
+    };
+    const a = f.session.showStatusWindow(), b = f.session.showStatusWindow();
+    await new Promise(resolve => setImmediate(resolve));
+    gate.resolve({ shown: true });
+    assert.deepEqual(await a, { shown: true }); assert.deepEqual(await b, { shown: true });
+    assert.equal(requests, 1); assert.equal(f.calls.filter(([name]) => name === 'connect').length, 1);
+    f.client.request = async () => ({ shown: true, raw: MARKER });
+    await assert.rejects(f.session.showStatusWindow(), error => error.code === 'DESKTOP_SHOW_FAILED');
+    const late = deferred(); f.client.request = () => late.promise;
+    const showing = f.session.showStatusWindow(); await new Promise(resolve => setImmediate(resolve));
+    await f.session.close(); late.resolve({ shown: true });
+    await assert.rejects(showing); await assert.rejects(f.session.showStatusWindow());
+  } finally { await f.session.close(); }
+});
+
+test('explicit show leaves unknown saved mode bytes untouched and keeps ping/reporting usable', async () => {
+  const { writeFile, readFile } = await import('node:fs/promises');
+  const f = fixture();
+  try {
+    const record = join(f.modeStateDirectory, `${THREAD}.json`);
+    const bytes = '{"version":1,"mode":"UNKNOWN"}';
+    await writeFile(record, bytes);
+    await assert.rejects(f.session.getMode(), error => error.code === 'DESKTOP_MODE_STORAGE_FAILED');
+    f.client.request = async () => ({ shown: false });
+    f.client.ping = async () => ({});
+    assert.deepEqual(await f.session.showStatusWindow(), { shown: false });
+    await f.session.probeBridge();
+    await f.session.call('list_capabilities', {});
+    assert.equal(await readFile(record, 'utf8'), bytes);
+    assert.equal(f.session.getBridge().state, 'responsive');
+  } finally { await f.session.close(); }
+});
+
+test('local show rejects any options before creating resources', async () => {
+  const f = fixture();
+  f.client.request = async () => ({ shown: true });
+  try {
+    for (const options of [{ target: OTHER_THREAD }, { path: MARKER }, {}, null])
+      await assert.rejects(f.session.showStatusWindow(options));
+    assert.deepEqual(f.calls, []);
+  } finally { await f.session.close(); }
+});
+
 function deferred() {
   let resolve;
   let reject;
@@ -24,7 +76,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture({ threadId = THREAD, connect, names = TOOLS } = {}) {
+function fixture({ threadId = THREAD, connect, names = TOOLS, bridgeOptions = {} } = {}) {
   mkdirSync(CACHE, { recursive: true });
   const modeStateDirectory = mkdtempSync(join(CACHE, "desktop-session-test-"));
   const calls = [];
@@ -49,6 +101,9 @@ function fixture({ threadId = THREAD, connect, names = TOOLS } = {}) {
   const session = createDesktopChatSession({
     threadId,
     modeStateDirectory,
+    bridgeIntervalMs: 0,
+    reportBridge: async () => {},
+    ...bridgeOptions,
     clientFactory() { calls.push(["clientFactory"]); return client; },
     transportFactory(options) {
       calls.push(["transportFactory", options]);
@@ -63,7 +118,7 @@ function fixture({ threadId = THREAD, connect, names = TOOLS } = {}) {
       rmSync(modeStateDirectory, { recursive: true, force: true });
     }
   };
-  return { session, calls, response, client, transport };
+  return { session, calls, response, client, transport, modeStateDirectory };
 }
 
 test("desktop session rejects invalid host UUIDs before creating either resource", async () => {
@@ -92,6 +147,61 @@ test("desktop session rejects invalid host UUIDs before creating either resource
   assert.equal(new Set(messages).size, 1, "invalid host bindings use a fixed diagnostic");
 });
 
+test('transport close fences cached startup and late ping; errors alone do not end a session', async () => {
+  const reports = [];
+  const pending = deferred();
+  const f = fixture({ bridgeOptions: { reportBridge: async value => reports.push(value) } });
+  try {
+    await f.session.start();
+    f.client.ping = () => pending.promise;
+    const probe = f.session.probeBridge();
+    f.client.onerror?.(Error(MARKER));
+    assert.notEqual(f.session.getBridge().state, 'ended');
+    f.client.onclose();
+    pending.resolve({});
+    await probe;
+    assert.equal(f.session.getBridge().state, 'ended');
+    await assert.rejects(f.session.start());
+    await assert.rejects(f.session.call('list_capabilities', {}));
+    assert.equal(reports.at(-1).state, 'ended');
+  } finally { await f.session.close(); }
+});
+
+test('communication and current root reference expire independently; globals are checked each time', async () => {
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  let now = 1800000000000;
+  const reports = [];
+  const f = fixture({ bridgeOptions: {
+    bridgeClock: () => new Date(now), reportBridge: async value => reports.push(value)
+  } });
+  try {
+    globalThis.nodeRepl = { requestMeta: { threadId: THREAD.toUpperCase() } };
+    globalThis.atcDesktop = f.session;
+    await f.session.start();
+    let pingOptions;
+    f.client.ping = async options => { pingOptions = options; return {}; };
+    await f.session.probeBridge();
+    assert.equal(pingOptions.timeout, 2500);
+    assert.equal(f.session.getBridge().state, 'responsive');
+    assert.equal(f.session.getBridge().referenceState, 'verified');
+    delete globalThis.nodeRepl;
+    now += 16000;
+    await f.session.probeBridge();
+    assert.equal(f.session.getBridge().state, 'responsive');
+    assert.equal(f.session.getBridge().referenceState, 'unverified');
+    f.client.ping = async () => { throw Error(MARKER); };
+    await f.session.probeBridge();
+    assert.equal(f.session.getBridge().state, 'unverified');
+    assert.ok(reports.every(value => !JSON.stringify(value).includes(MARKER)));
+  } finally {
+    for (const name of ['nodeRepl', 'atcDesktop']) {
+      if (globals[name]) Object.defineProperty(globalThis, name, globals[name]);
+      else delete globalThis[name];
+    }
+    await f.session.close();
+  }
+});
+
 test("desktop session rejects unknown and nonstring tools before lazy creation", async () => {
   const f = fixture();
   try {
@@ -107,6 +217,126 @@ test("desktop session rejects unknown and nonstring tools before lazy creation",
   } finally {
     await f.session.close();
   }
+});
+
+test('only synchronous method entry refreshes reference, never background ping or cached identity', async () => {
+  const descriptors = Object.getOwnPropertyDescriptors(globalThis);
+  let now = 1800000000000;
+  const f = fixture({ bridgeOptions: { bridgeClock: () => new Date(now) } });
+  try {
+    Object.defineProperty(globalThis, 'nodeRepl', { configurable: true, writable: true,
+      value: { requestMeta: { threadId: THREAD } } });
+    Object.defineProperty(globalThis, 'atcDesktop', { configurable: true, writable: true, value: f.session });
+    await f.session.start();
+    f.client.ping = async () => ({});
+    const original = f.session.getBridge();
+    now += 10000;
+    let metadataReads = 0;
+    Object.defineProperty(globalThis, 'nodeRepl', { configurable: true,
+      get() { metadataReads++; throw Error('background must not read request metadata'); } });
+    await f.session.probeBridge();
+    assert.equal(metadataReads, 0);
+    assert.equal(f.session.getBridge().lastReferenceAt, original.lastReferenceAt);
+    Object.defineProperty(globalThis, 'nodeRepl', { configurable: true, writable: true,
+      value: { requestMeta: { threadId: THREAD } } });
+    await f.session.probeBridge();
+    assert.equal(f.session.getBridge().lastReferenceAt, original.lastReferenceAt);
+    const communication = f.session.getBridge().lastConfirmedAt;
+    now += 1000;
+    await f.session.getMode();
+    assert.equal(f.session.getBridge().lastReferenceAt, new Date(now).toISOString());
+    assert.equal(f.session.getBridge().lastConfirmedAt, communication);
+    now += 1000;
+    await f.session.call('list_capabilities', {});
+    assert.equal(f.session.getBridge().lastReferenceAt, new Date(now).toISOString());
+    assert.equal(f.session.getBridge().lastConfirmedAt, communication);
+    globalThis.nodeRepl.requestMeta.threadId = OTHER_THREAD;
+    await f.session.getMode();
+    assert.equal(f.session.getBridge().referenceState, 'unverified');
+    globalThis.nodeRepl.requestMeta.threadId = THREAD;
+    globalThis.atcDesktop = {};
+    await f.session.getMode();
+    assert.equal(f.session.getBridge().referenceState, 'unverified');
+    globalThis.atcDesktop = f.session;
+    await f.session.getMode();
+    delete globalThis.nodeRepl;
+    now += 15000;
+    await f.session.probeBridge();
+    assert.equal(f.session.getBridge().referenceState, 'unverified');
+    assert.equal(f.session.getBridge().state, 'responsive');
+    Object.defineProperty(globalThis, 'nodeRepl', { configurable: true, get() { throw Error(MARKER); } });
+    await f.session.getMode();
+    assert.equal(f.session.getBridge().referenceState, 'unverified');
+  } finally {
+    for (const name of ['nodeRepl', 'atcDesktop']) {
+      if (descriptors[name]) Object.defineProperty(globalThis, name, descriptors[name]);
+      else delete globalThis[name];
+    }
+    await f.session.close();
+  }
+});
+
+test('startup captures reference before asynchronous handshake and cannot recapture later identity', async () => {
+  const descriptors = Object.getOwnPropertyDescriptors(globalThis);
+  let now = 1800000000000;
+  const ready = deferred();
+  const f = fixture({ connect: () => ready.promise, bridgeOptions: { bridgeClock: () => new Date(now) } });
+  try {
+    Object.defineProperty(globalThis, 'nodeRepl', { configurable: true, writable: true,
+      value: { requestMeta: { threadId: THREAD } } });
+    Object.defineProperty(globalThis, 'atcDesktop', { configurable: true, writable: true, value: f.session });
+    const starting = f.session.start();
+    delete globalThis.nodeRepl;
+    now += 16000;
+    ready.resolve();
+    await starting;
+    assert.equal(f.session.getBridge().lastReferenceAt, new Date(now - 16000).toISOString());
+    assert.equal(f.session.getBridge().referenceState, 'unverified');
+    assert.equal(f.session.getBridge().state, 'responsive');
+  } finally {
+    for (const name of ['nodeRepl', 'atcDesktop']) {
+      if (descriptors[name]) Object.defineProperty(globalThis, name, descriptors[name]);
+      else delete globalThis[name];
+    }
+    await f.session.close();
+  }
+});
+
+test('closed fake renderer and unavailable manager do not stop ping, reporting or six tools', async () => {
+  let onClose;
+  let opens = 0;
+  let writes = 0;
+  const reports = [];
+  const window = createStatusWindow({ threadId: THREAD, statusRefreshIntervalMs: 0,
+    rendererFactory: async options => {
+      opens++;
+      onClose = options.onClose;
+      return { write() { writes++; }, async close() {} };
+    },
+    createObserver: () => ({ async start() {}, async stop() {},
+      getStatus: () => ({ state: 'observing', threadId: THREAD }) })
+  });
+  const f = fixture({ bridgeOptions: { reportBridge: value => {
+    reports.push(value);
+    throw Error(MARKER);
+  } } });
+  try {
+    await window.start();
+    f.client.notification = async notification => window.acceptBridge(notification.params);
+    f.client.ping = async () => ({});
+    await f.session.start();
+    onClose();
+    await window.close();
+    const previousWrites = writes;
+    await f.session.probeBridge();
+    for (const name of TOOLS) await f.session.call(name, {});
+    assert.equal(f.session.getBridge().state, 'responsive');
+    assert.ok(reports.length >= 2);
+    assert.equal(writes, previousWrites);
+    assert.equal(opens, 1);
+    assert.equal(window.acceptBridge(reports.at(-1)), false);
+    assert.ok(reports.every(value => !JSON.stringify(value).includes(MARKER)));
+  } finally { await f.session.close(); await window.close(); }
 });
 
 test("desktop session shares concurrent startup and returns isolated host bindings", async () => {
@@ -133,6 +363,20 @@ test("desktop session shares concurrent startup and returns isolated host bindin
   } finally {
     await f.session.close();
   }
+});
+
+test("current desktop catalog query identifies seed contents and labels an unmarked legacy receipt", async t => {
+  const f = fixture();
+  t.after(() => f.session.close());
+  for (const version of [undefined, "sha256:" + "bc".repeat(32)]) {
+    f.client.callTool = async request => {
+      assert.deepEqual(request, { name: "list_capabilities", arguments: { limit: 1 } });
+      return { isError: false, structuredContent: { capabilities: [], ...(version && {seedCatalogVersion:version}) } };
+    };
+    assert.equal(await f.session.getSeedCatalogVersion(), version ?? "默认目录版本未知");
+  }
+  f.client.callTool = async () => f.response;
+  await assert.rejects(f.session.getSeedCatalogVersion());
 });
 
 test("desktop session permits exactly six tools and preserves server validation and full MCP results", async () => {

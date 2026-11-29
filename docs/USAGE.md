@@ -85,13 +85,24 @@ From the checkout root on Windows:
 
 None requires a browser. Ask the Agent to compare candidates, or to switch to
 an eligible ready candidate, then check the real work and its result.
-The manager is independent of `node_repl` and displays hook metadata only;
-it does not provide a global six-tool service. Window controls are read-only
+The comparison's `coverage` field counts matching entries in the current
+catalog and lists the IDs left out. The selection explanation names the
+directly applicable alternatives whose availability still needs checking.
+An empty task category prompts the Agent to check the tools and Skills
+available in the current host.
+
+The manager is independent of `node_repl` and separately displays Hook metadata
+and locally self-reported bridge status; it does not provide a global six-tool service.
+Window controls are read-only
 display controls and do not take over the Codex GUI.
 
 The single-chat window has no real observer connection by default. Observation
 requires an explicitly trusted current thread binding via `ATC_STATUS_THREAD_ID`
-or a supported desktop bridge. Do not guess a thread from recent logs or chats.
+or a desktop bridge with a supported host observation source. The window hosted
+by the independent manager has no independent host observation source; a newer
+manager can separately forward current-chat Hook metadata while the bridge and
+window are active. Hook IPC is unauthenticated, and real display must be verified.
+Do not guess a thread from recent logs or chats.
 The separate current-chat bridge requires host-provided
 `node_repl` `requestMeta.threadId`, strict UUID validation, and a matching
 current binding before each use. It is not automatically connected.
@@ -109,6 +120,21 @@ The public setup, per-call guard, and owned cleanup examples are in the
 
 “关闭浮窗 / Close window”和标题栏 X 只关闭此浮窗及其自有观察与刷新资源。
 聊天和六个元数据工具继续可用，权限不变，窗口不会自动重开。
+桌面桥接在项目内按当前聊天保存这一关闭意图，正常重连后也不会擅自重开。
+需要时可以在该聊天中说“打开当前聊天状态窗”；Agent 核验当前聊天绑定并调用
+重开方法后，只有收到窗口实际显示的确认才会报告已打开。重开失败应如实说明，
+不会影响聊天或改变已保存的模式。
+当前桌面宿主使用进程内传输时，可由已运行的独立多聊天管理器托管单聊原生浮窗。
+托管窗口的独立真实宿主观察源仍未连接；新版管理器可另行转发当前聊天的 Hook 元数据，
+本机 IPC 未认证，事件只代表记录到的范围，“已返回”不代表业务成功。更新代码后，
+旧管理器进程不会自动加载新版；真实窗口效果须现场核验。管理器不可达或显示未确认时应如实报告。
+六工具与独立管理器分别工作，不能用窗口是否存在推断桥接状态。
+
+两个窗口中的“助手通信”表示当前聊天建议器最近一次通信检查的结果，不代表真实
+宿主观察已连接；“当前 Agent 引用”表示
+最近一次绑定核验，两者分别计时。尚未结束的连接证据超过 15 秒会显示“待核验”；它不等于
+已经确定断线。聊天事件或 Hook 状态单独展示，没有事件也不等于断线。这些是
+本机自报的显示信息，不用于身份认证或权限判断。
 
 ## Native window language
 
@@ -165,16 +191,18 @@ loaded method Skills; a method Skill is Agent-used instructions, not an MCP or
 CLI executable endpoint. Entries, availability, use, and quality are self-reported.
 Deterministic defaults are not quality rankings or paid-model recommendations.
 
-The default catalog is read at stdio process startup. An external refresh
+The default catalog is read when the advisor session starts. An external refresh
 replaces the complete bounded snapshot of host-visible entries for that session;
 it is not disk discovery or a partial append. Omit commands, paths, URLs, and
 Skill bodies from metadata. Default and external entries total at most 256;
 pages contain at most 50 entries and a comparison contains at most four.
-An empty snapshot clears external entries. Refresh disappears on process exit;
-it does not hot-upgrade existing processes or synchronize the resident manager
+An empty snapshot clears external entries. Refresh disappears when the advisor
+session ends; it does not hot-upgrade existing sessions or synchronize the resident manager
 or optional HTTP panel.
 
 ### 当前聊天的选择模式
+
+读取 `.xlsx` 中指定工作表或单元格时，先查 `file_read`，比较时附加 `requiredTaskTypes: ["xlsx_sheet_read"]`。这个标签描述入口的用途。就绪状态按本次能否解析指定工作表核验。能读取普通文本的工具仍可参与文本任务；工作表解析失败时，该入口在这次工作簿比较中标为不可用。
 
 用户可以说“当前聊天启用 manual（手动）模式”、“启用 recommend（推荐）模式”
 或“启用 auto（自动）模式”，也可以询问当前模式。
@@ -265,3 +293,7 @@ TCP. Naming is not authentication or an ACL: IPC and payloads are unauthenticate
 Other local processes could forge status, read metadata, or cause denial of
 service. The manager has no execution endpoint or native approval authority;
 host permissions and approvals remain authoritative.
+
+## 主动能力路由
+
+新适用任务先按 taskType 列出候选，再比较最多四项；收录不代表 ready，未核验保持 not_checked。每个入口决策一次，实际执行后报告采用。桌面桥接与 stdio 的入口选择、manual/recommend/auto、简短决策提示及例外见[任务开始时主动路由](DESKTOP_BRIDGE.md#任务开始时主动路由)。服务初始化提示只指导 Agent，不强制调用或授予权限，也不证明无人值守采用。

@@ -251,3 +251,41 @@ test("comparison and selection eviction cascade to their status records", t => {
   assert.deepEqual(success(status(instance, latest.selectionId)).taskStatus, kept);
   success(status(instance, newest.selectionId));
 });
+
+test("known report tools return safe repair instructions for malformed payloads", t => {
+  const instance = advisor(t);
+  const { selection } = compare(instance);
+  const selectionId = selection.selectionId;
+  const cases = [
+    ["report_task_status", [
+      { state: "running", reason: "none" },
+      { selectionId: MARKER, state: "running", reason: "none" },
+      { selectionId, state: "running", reason: "awaiting_user" },
+      { selectionId, state: [MARKER], reason: "none" },
+    ], ["state", "reason", "running", "none", "waiting", "awaiting_user", "cancelled", "user_cancelled", "taskLabel"]],
+    ["report_capability_use", [
+      { selectionId, capabilityId: MARKER, outcome: "success" },
+      { selectionId: 42, actualCapabilityId: "local_cli", outcome: "succeeded" },
+      { selectionId, actualCapabilityId: MARKER, outcome: "not_run" },
+      { selectionId, actualCapabilityId: null, outcome: "not_run", evidenceCallId: MARKER },
+      { selectionId, actualCapabilityId: "local_cli", outcome: "succeeded", quality: MARKER },
+    ], ["actualCapabilityId", "outcome", "succeeded", "failed", "not_run", "null", "evidenceCallId", "quality"]],
+  ];
+  for (const [name, payloads, keys] of cases) {
+    const requests = [...payloads, null, [MARKER]].map(args => ({ name, arguments: args }));
+    for (const request of [...requests, { name }, { name, arguments: {}, extra: MARKER }]) {
+      const result = instance.dispatch(request);
+      denied(result, 400);
+      const { error } = result.structuredContent;
+      for (const key of [name, "selection.selectionId", "UUID", ...keys]) {
+        assert.ok(error.includes(key), key);
+      }
+      assert.ok(!JSON.stringify(result).includes(selectionId));
+      assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    }
+  }
+  assert.equal(dispatch(instance, "list_capabilities", { offset: MARKER }).structuredContent.error,
+    "参数无效；仅接受工具声明的结构化标签与标识。");
+  assert.equal(success(status(instance, selectionId)).taskStatus.selectionId, selectionId);
+  assert.equal(success(report(instance, selectionId)).report.selectionId, selectionId);
+});

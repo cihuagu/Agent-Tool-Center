@@ -392,3 +392,51 @@ test('history and capacity are bounded, active sessions are retained, and stalen
   assert.equal(state.snapshot().sessions.length, 16);
   assert.equal(state.snapshot().capacity.full, true);
 });
+
+for (const limit of ['threads', 'instances', 'chatInstances']) {
+  test(`v2 capacity ${limit}: strict flag, invalid/replay isolation, expiry and recovery; v1 unchanged`, () => {
+    let now = 1800000000000;
+    const state = createMultiChatState({ clock: () => new Date(now) });
+    const id = n => `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
+    const make = (chat, instance, extra = {}) => ({ threadId: id(chat), instanceId: id(instance),
+      sequence: 1, startedAt: new Date(1800000000000).toISOString(), sentAt: new Date(now).toISOString(),
+      state: 'responsive', lastConfirmedAt: new Date(now).toISOString(), referenceState: 'verified',
+      lastReferenceAt: new Date(now).toISOString(), ...extra });
+    const baseline = state.snapshot();
+    const v1 = () => assert.deepEqual(state.snapshot(), { ...baseline, generatedAt: new Date(now).toISOString() });
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, false);
+    const count = limit === 'instances' ? 64 : 16;
+    for (let n = 0; n < count; n++) assert.equal(state.acceptBridge(
+      make(limit === 'threads' ? n : limit === 'instances' ? Math.floor(n / 16) : 0, n)), true);
+    const rejected = make(limit === 'chatInstances' ? 0 : 99, 99);
+    for (const invalid of [{ ...rejected, extra: true },
+      { ...rejected, sentAt: new Date(now + 1).toISOString() },
+      { ...rejected, sentAt: new Date(now - 15000).toISOString(), startedAt: new Date(now - 15000).toISOString(),
+        lastConfirmedAt: null, state: 'unverified', lastReferenceAt: null, referenceState: 'unverified' },
+      make(0, 0)]) {
+      assert.equal(state.acceptBridge(invalid), false);
+      assert.equal(state.displaySnapshot().bridgeCapacityFull, false);
+    }
+    assert.equal(state.acceptBridge(rejected), false);
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, true);
+    v1();
+    assert.deepEqual(state.displaySnapshot().sessions, []);
+    assert.ok(state.displaySnapshot().bridges.every(item => item.state !== 'responsive' && item.referenceState === 'unverified'));
+    now += 10000;
+    assert.equal(state.acceptBridge(make(0, 0, { sequence: 2 })), true);
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, true);
+    // A duplicate of a rejected competitor cannot renew pressure (even with fresh timestamps).
+    assert.equal(state.acceptBridge({ ...rejected, sentAt: new Date(now).toISOString() }), false);
+    now += 5000;
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, false);
+    assert.equal(state.displaySnapshot().bridges.find(item => item.threadId === id(0)).state, 'responsive');
+    v1();
+    assert.equal(state.acceptBridge(make(limit === 'chatInstances' ? 0 : 99, 99, { sequence: 2 })), false);
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, true, 'actual capacity still rejects a fresh attempt');
+    now += 301000;
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, false);
+    assert.equal(state.acceptBridge(make(limit === 'chatInstances' ? 0 : 99, 99, { sequence: 3 })), true);
+    assert.equal(state.displaySnapshot().bridgeCapacityFull, false);
+    v1();
+  });
+}

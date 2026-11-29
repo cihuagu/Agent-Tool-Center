@@ -1,16 +1,17 @@
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
-import { createCapabilityAdvisor, CAPABILITY_ADVISOR_TOOLS } from "./capability-advisor.mjs";
+import { routeRawMessage, registerCapabilityTools } from "./capability-transport.mjs";
+import { createCapabilityAdvisor, CAPABILITY_SERVER_INSTRUCTIONS } from "./capability-advisor.mjs";
 
 const require = createRequire(new URL("../package.json", import.meta.url));
 
 async function main() {
-  let Server, StdioServerTransport, ListToolsRequestSchema, CallToolRequestSchema;
+  let Server, StdioServerTransport, ListToolsRequestSchema, CallToolRequestSchema, McpError, ErrorCode;
   try {
     ({ Server } = require("@modelcontextprotocol/sdk-v1/server/index.js"));
     ({ StdioServerTransport } = require("@modelcontextprotocol/sdk-v1/server/stdio.js"));
-    ({ ListToolsRequestSchema, CallToolRequestSchema } = require("@modelcontextprotocol/sdk-v1/types.js"));
+    ({ ListToolsRequestSchema, CallToolRequestSchema, McpError, ErrorCode } = require("@modelcontextprotocol/sdk-v1/types.js"));
   } catch {
     process.stderr.write("项目内官方 MCP SDK 缺失；未自动安装，请查阅聊天内能力选择助手文档。\n");
     process.exitCode = 1;
@@ -28,14 +29,15 @@ async function main() {
   let bridge;
   if (process.env.ATC_STATUS_WINDOW === "1") {
     try {
-      const { createStatusWindow } = await import("./status-window.mjs");
+      const { createStatusWindow, createStatusWindowSession } = await import("./status-window.mjs");
       const { selectedThread } = await import("./codex-observer.mjs");
       let threadId = null;
       if (process.env.ATC_STATUS_THREAD_ID !== undefined) {
         try { threadId = selectedThread(process.env.ATC_STATUS_THREAD_ID); }
         catch { process.stderr.write("原生状态窗观察范围无效；宿主观察未连接。\n"); }
       }
-      bridge = createStatusWindow({
+      const factory = threadId ? createStatusWindowSession : createStatusWindow;
+      bridge = factory({
         threadId, desktopMode: process.env.ATC_STATUS_DESKTOP_CONTEXT === "1"
       });
       void bridge.start().catch(() => {
@@ -49,7 +51,7 @@ async function main() {
   const transport = new StdioServerTransport(input, process.stdout);
   const server = new Server(
     { name: "agent-tool-center-capability-advisor", version: "0.1.0" },
-    { capabilities: { tools: {} } }
+    { capabilities: { tools: {} }, instructions: CAPABILITY_SERVER_INSTRUCTIONS }
   );
   let lines;
   let closing;
@@ -84,19 +86,34 @@ async function main() {
 
   server.onclose = onEnd;
   server.onerror = () => {};
+  server.fallbackRequestHandler = async (request, extra) => {
+    if (request.method !== 'atc/status-window/show') {
+      throw new McpError(ErrorCode.MethodNotFound, 'Unsupported request');
+    }
+    if (request.jsonrpc !== '2.0' ||
+        Object.keys(request).some(key => !['jsonrpc', 'id', 'method', 'params'].includes(key)) ||
+        !request.params || Array.isArray(request.params) || typeof request.params !== 'object' ||
+        Object.keys(request.params).length !== 0) {
+      throw new McpError(ErrorCode.InvalidParams, 'Invalid window request');
+    }
+    if (closing || !bridge?.showStatusWindow) return { shown: false };
+    const result = await bridge.showStatusWindow({ signal: extra.signal });
+    return { shown: !closing && result?.shown === true };
+  };
+  // Optional display metadata uses an MCP notification, never a seventh tool.
+  // Validate the entire original envelope before any schema can strip fields.
+  server.fallbackNotificationHandler = notification => {
+    if (notification.jsonrpc !== '2.0' || notification.method !== 'notifications/atc/bridge' ||
+        Object.keys(notification).some(key => !['jsonrpc', 'method', 'params'].includes(key))) return;
+    try { bridge?.acceptBridge(notification.params); } catch { /* display only */ }
+  };
   process.once("SIGINT", onEnd);
   process.once("SIGTERM", onEnd);
 
   try {
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: structuredClone(CAPABILITY_ADVISOR_TOOLS)
-    }));
-    server.setRequestHandler(CallToolRequestSchema, async request => {
-      const rawParams = request.params.arguments.rawParams;
-      const result = advisor.dispatch(rawParams);
-      try { bridge?.accept(rawParams?.name, result); }
+    registerCapabilityTools(server, { ListToolsRequestSchema, CallToolRequestSchema }, advisor, (name, result) => {
+      try { bridge?.accept(name, result); }
       catch { process.stderr.write("原生状态窗显示通道不可用；聊天仍可继续。\n"); }
-      return result;
     });
     await server.connect(transport);
     if (closing) return;
@@ -106,17 +123,7 @@ async function main() {
       let routed = line;
       try {
         const message = JSON.parse(line);
-        if (message?.method === "tools/call") {
-          // Preserve raw params before SDK metadata validation or field stripping.
-          // Only this server-created envelope is unwrapped by the handler.
-          routed = JSON.stringify({
-            ...message,
-            params: {
-              name: "compare_capabilities",
-              arguments: { rawParams: message.params ?? null }
-            }
-          });
-        }
+        routed = JSON.stringify(routeRawMessage(message));
       } catch {
         // Leave malformed JSON to the SDK without printing the rejected input.
       }

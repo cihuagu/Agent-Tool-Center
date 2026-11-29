@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 import { createCapabilityAdvisor } from "../src/capability-advisor.mjs";
 
 const MARKER = "REJECTED_SECRET_MARKER";
@@ -42,6 +45,32 @@ function denied(result, status) {
 }
 
 const list = (instance, args = {}) => success(invoke(instance, "list_capabilities", args));
+
+test("default catalog version follows normalized seed contents across restarts and external refresh", async t => {
+  const instance = advisor(t);
+  const version = list(instance).seedCatalogVersion;
+  assert.match(version, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(list(advisor(t), { taskType: "terminal" }).seedCatalogVersion, version);
+  refresh(instance, [record()]);
+  assert.equal(list(instance).seedCatalogVersion, version);
+  assert.equal(list(instance).catalogRevision, 2);
+  await mkdir(new URL("../.cache/", import.meta.url), { recursive: true });
+  const dir = await mkdtemp(new URL("../.cache/seed-version-", import.meta.url));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const js = join(dir, "capability-advisor.mjs");
+  const seeds = JSON.parse(await readFile(new URL("../src/capabilities.json", import.meta.url), "utf8"));
+  await copyFile(new URL("../src/capability-advisor.mjs", import.meta.url), js);
+  const { createCapabilityAdvisor: fromFixture } = await import(pathToFileURL(js));
+  const simulate = async () => {
+    await writeFile(join(dir, "capabilities.json"), JSON.stringify(seeds));
+    const fresh = fromFixture();
+    try { return list(fresh).seedCatalogVersion; } finally { fresh.close(); }
+  };
+  seeds.capabilities.reverse();
+  assert.equal(await simulate(), version);
+  seeds.capabilities.find(entry => entry.capabilityId === "local_cli").taskTypes.pop();
+  assert.notEqual(await simulate(), version);
+});
 const refresh = (instance, capabilities) =>
   success(invoke(instance, "refresh_capabilities", { capabilities }));
 const compare = (instance, candidates, taskType = "custom_task") =>
@@ -484,4 +513,33 @@ test("agent_method rejects non-Skills, invalid bindings and forged fields atomic
     assert.deepEqual(list(instance), before);
   }
   assert.equal(compare(instance, [candidate(skill.capabilityId)], "code_review").status, "ready");
+});
+
+test('taskType list rejects unsafe IDs and open arguments without mutation', t => {
+  const instance = advisor(t);
+  const before = list(instance);
+  for (const taskType of ['', 'x', 'File_read', '../file_read', 'aa\n', null, 7, [], {}, 'a'.repeat(65)]) {
+    denied(invoke(instance, 'list_capabilities', { taskType }));
+  }
+  denied(invoke(instance, 'list_capabilities', {taskType:'file_read', extra:true}));
+  assert.deepEqual(list(instance), before);
+});
+
+test('taskType filters mixed catalog before stable counting and paging', t => {
+  const instance = advisor(t);
+  refresh(instance, [record('zz_match', {taskTypes:['custom_task','file_read']}),
+    record('aa_other', {taskTypes:['other_task']}), record('bb_match')]);
+  const original = list(instance);
+  const expected = original.capabilities.filter(item => item.taskTypes.includes('custom_task'));
+  const first = list(instance, {taskType:'custom_task',limit:1});
+  const second = list(instance, {taskType:'custom_task',limit:1,offset:first.nextOffset});
+  assert.equal(first.total, 2);
+  assert.equal(first.nextOffset, 1);
+  assert.equal(second.nextOffset, null);
+  assert.deepEqual([...first.capabilities,...second.capabilities], expected);
+  assert.equal(first.catalogRevision, original.catalogRevision);
+  assert.equal(list(instance,{taskType:'custom_task',offset:2}).capabilities.length,0);
+  assert.equal(list(instance,{taskType:'unknown_task'}).total,0);
+  assert.deepEqual(list(instance), original);
+  assert.equal(list(instance,{taskType:'file_read'}).capabilities.some(x=>x.capabilityId==='zz_match'),true);
 });

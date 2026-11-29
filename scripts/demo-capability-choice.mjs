@@ -69,7 +69,8 @@ async function run() {
     return result.structuredContent;
   }
   try {
-    call("list_capabilities", {});
+    const listing = call("list_capabilities", {});
+    console.log(listing.seedCatalogVersion ? "默认目录版本 " + listing.seedCatalogVersion : "默认目录版本未知");
     const candidates = [
       {
         capabilityId: "demo_read_file",

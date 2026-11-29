@@ -4,19 +4,14 @@ import { access, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCodexObserver, selectedThread } from "./codex-observer.mjs";
+import { createBridgeState } from './bridge-state.mjs';
+import { createWindowPreference } from './status-window-preference.mjs';
+import { validateHookEvent } from './multi-chat-state.mjs';
+import { createAdoptionProjection } from './adoption-projection.mjs';
 
-const ID = /^[a-z][a-z0-9_]{1,63}$/;
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/;
 const TOOL = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const NAME = /^[\p{L}\p{N} ._()\-]{1,80}$/u;
-const EVIDENCE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|call_[A-Za-z0-9_-]{6,100})$/i;
-const REASONS = {
-  running: ["none"],
-  waiting: ["awaiting_tool", "awaiting_user", "permission_required", "dependency_unavailable", "tool_error"],
-  cancelled: ["user_cancelled"]
-};
-const QUALITY = ["not_assessed", "meets_requirement", "does_not_meet"];
 const ERRORS = new Set([
   "OBSERVER_SOURCE_UNAVAILABLE", "OBSERVER_SOURCE_CLOSED", "OBSERVER_RESPONSE_LIMIT",
   "OBSERVER_PROTOCOL_ERROR", "OBSERVER_READ_FAILED", "OBSERVER_RPC_TIMEOUT",
@@ -25,7 +20,6 @@ const ERRORS = new Set([
 const DIAGNOSTIC = "原生状态窗显示通道不可用；聊天仍可继续，未记录原始诊断内容。\n";
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const matches = (pattern, value) => typeof value === "string" && pattern.test(value);
-const label = value => matches(NAME, value) && value.trim() === value;
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 const iso = value => typeof value === "string" &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value) &&
@@ -37,18 +31,40 @@ function scope(value) {
 }
 
 export function createStatusProjection({
-  threadId = null, now = () => new Date(), desktopMode = false
+  threadId = null, now = () => new Date(), desktopMode = false, bridgeCapacityFull = () => false,
+  hookObservation = false, currentAdoption
 } = {}) {
   const thread = scope(threadId);
-  const comparisons = new Map();
-  const selections = new Map();
+  const bridges = createBridgeState({ clock: now });
+  let hasBridge = false;
+  function acceptBridge(report) {
+    if (!thread || report?.threadId !== thread || !bridges.accept(report)) return false;
+    hasBridge = true;
+    return true;
+  }
+  function bridgeSnapshot() {
+    const entry = bridges.snapshot()[0];
+    if (entry && bridgeCapacityFull()) return { state: 'unverified', lastConfirmedAt: entry.lastConfirmedAt,
+      referenceState: 'unverified', lastReferenceAt: entry.lastReferenceAt };
+    return entry ? { state: entry.state, lastConfirmedAt: entry.lastConfirmedAt,
+      referenceState: entry.referenceState, lastReferenceAt: entry.lastReferenceAt }
+      : { state: 'unknown', lastConfirmedAt: null, referenceState: 'unverified', lastReferenceAt: null };
+  }
   const seen = new Set();
   const history = [];
   const hostStates = new Map();
   let hostCurrent = null;
   let latestSourceAt = null;
-  let current = null;
   let observer = { state: "unconnected", threadId: thread };
+  let hookCurrent = null;
+  let hookLastAt = null;
+  let hookTurn = null;
+  let hookClosed = false;
+  let hookTurnAt = null;
+  let hookCapacityLimited = false;
+  let hookRetiredAt = null;
+  const hookCalls = new Map();
+  const hookTurns = new Map();
   const received = () => now().toISOString();
 
   function remember(key) {
@@ -63,163 +79,7 @@ export function createStatusProjection({
     if (history.length > 100) history.shift();
   }
 
-  function select(selection, comparison) {
-    if (!object(selection) || !matches(UUID, selection.selectionId) ||
-        selection.comparisonId !== comparison.comparisonId ||
-        !integer(selection.catalogRevision) ||
-        selection.catalogRevision !== comparison.catalogRevision ||
-        !comparison.candidates.some(candidate =>
-          candidate.candidateId === selection.candidateId &&
-          candidate.capabilityId === selection.capabilityId)) return false;
-    if (!remember(`selection:${selection.selectionId}`)) return true;
-    const candidate = comparison.candidates.find(item =>
-      item.candidateId === selection.candidateId &&
-      item.capabilityId === selection.capabilityId);
-    const previous = current?.comparisonId === comparison.comparisonId ? current : null;
-    const card = {
-      comparisonId: comparison.comparisonId,
-      selectionId: selection.selectionId,
-      taskLabel: comparison.taskType,
-      selectedCapabilityId: selection.capabilityId,
-      selectedCapabilityName: candidate.name,
-      actualCapabilityId: null,
-      actualCapabilityName: null,
-      state: "selected", reason: "unknown", verification: "agent_reported",
-      startedAt: null, endedAt: null, cancelledAt: null,
-      quality: "not_assessed", matchesSelection: null,
-      switchFrom: previous?.selectedCapabilityId ?? null,
-      switchFromName: previous?.selectedCapabilityName ?? null
-    };
-    selections.set(selection.selectionId, card);
-    while (selections.size > 50) selections.delete(selections.keys().next().value);
-    current = card;
-    append({
-      source: "agent_reported", state: "selected", capabilityId: selection.capabilityId,
-      comparisonId: comparison.comparisonId, selectionId: selection.selectionId,
-      receivedAt: received()
-    });
-    return true;
-  }
-
-  function accept(toolName, response) {
-    if (!object(response) || response.isError !== false ||
-        !object(response.structuredContent) ||
-        response.structuredContent.controlLevel !== "advice_only") return;
-    const data = response.structuredContent;
-    if (toolName === "compare_capabilities") {
-      if (!matches(UUID, data.comparisonId) || !matches(ID, data.taskType) ||
-          !integer(data.catalogRevision) || !["ready", "needs_check", "needs_selection"].includes(data.status) ||
-          !Array.isArray(data.candidates) || data.candidates.length < 1 ||
-          data.candidates.length > 4 || !data.candidates.every(item =>
-            object(item) && matches(UUID, item.candidateId) &&
-            matches(ID, item.capabilityId) && label(item.name))) return;
-      const pending = data.status === "needs_selection";
-      if (pending && (data.mode !== "manual" || data.selection !== null ||
-          data.candidates.filter(item =>
-            item.fit === "direct" && item.availability === "ready").length < 2)) return;
-      if (seen.has(`comparison:${data.comparisonId}`)) return;
-      const comparison = {
-        comparisonId: data.comparisonId, catalogRevision: data.catalogRevision,
-        taskType: data.taskType,
-        candidates: data.candidates.map(item => ({
-          candidateId: item.candidateId, capabilityId: item.capabilityId, name: item.name
-        }))
-      };
-      if (data.status === "ready" && !select(data.selection, comparison)) return;
-      if (data.status === "needs_check" || pending) {
-        if (data.selection !== null) return;
-        current = {
-          comparisonId: data.comparisonId, selectionId: null, taskLabel: data.taskType,
-          selectedCapabilityId: null, actualCapabilityId: null,
-          selectedCapabilityName: null, actualCapabilityName: null,
-          state: pending ? "waiting" : "needs_check",
-          reason: pending ? "awaiting_user" : "unknown", verification: "agent_reported",
-          startedAt: null, endedAt: null, cancelledAt: null, quality: "not_assessed",
-          matchesSelection: null, switchFrom: null, switchFromName: null
-        };
-        append({
-          source: "agent_reported", state: current.state, reason: current.reason, capabilityId: null,
-          comparisonId: data.comparisonId, receivedAt: received()
-        });
-      }
-      remember(`comparison:${data.comparisonId}`);
-      comparisons.set(data.comparisonId, comparison);
-      while (comparisons.size > 20) {
-        const oldest = comparisons.keys().next().value;
-        comparisons.delete(oldest);
-        for (const [id, card] of selections) {
-          if (card.comparisonId === oldest) selections.delete(id);
-        }
-      }
-    } else if (toolName === "select_capability") {
-      const comparison = comparisons.get(data.selection?.comparisonId);
-      if (comparison) select(data.selection, comparison);
-    } else if (toolName === "report_task_status") {
-      const record = data.taskStatus;
-      if (!object(record) || record.verification !== "agent_reported" ||
-          !matches(UUID, record.statusId) || !iso(record.recordedAt) ||
-          typeof record.state !== "string" || !Object.hasOwn(REASONS, record.state) ||
-          !REASONS[record.state].includes(record.reason) ||
-          (Object.hasOwn(record, "taskLabel") && !label(record.taskLabel))) return;
-      const card = selections.get(record.selectionId);
-      const comparison = comparisons.get(card?.comparisonId);
-      if (!card || record.comparisonId !== card.comparisonId ||
-          record.catalogRevision !== comparison?.catalogRevision ||
-          record.capabilityId !== card.selectedCapabilityId ||
-          !remember(`status:${record.statusId}`)) return;
-      const at = received();
-      append({
-        source: "agent_reported", state: record.state, reason: record.reason,
-        capabilityId: record.capabilityId, selectionId: record.selectionId,
-        comparisonId: card.comparisonId, statusId: record.statusId,
-        recordedAt: time(record.recordedAt), receivedAt: at
-      });
-      if (card.endedAt || ["succeeded", "failed", "not_run", "cancelled"].includes(card.state)) return;
-      card.state = record.state;
-      card.reason = record.reason;
-      if (record.taskLabel) card.taskLabel = record.taskLabel;
-      if (record.state === "running" && !card.startedAt) card.startedAt = time(record.recordedAt);
-      if (record.state === "cancelled") {
-        card.cancelledAt = at;
-        if (card.startedAt && !card.endedAt) card.endedAt = at;
-      }
-    } else if (toolName === "report_capability_use") {
-      const record = data.report;
-      if (!object(record) || record.verification !== "agent_reported" ||
-          !matches(UUID, record.reportId) ||
-          !["succeeded", "failed", "not_run"].includes(record.outcome) ||
-          !QUALITY.includes(record.quality) ||
-          (record.outcome === "not_run"
-            ? record.actualCapabilityId !== null || Object.hasOwn(record, "evidenceCallId")
-            : !matches(ID, record.actualCapabilityId)) ||
-          (Object.hasOwn(record, "evidenceCallId") && !matches(EVIDENCE, record.evidenceCallId))) return;
-      const card = selections.get(record.selectionId);
-      const comparison = comparisons.get(card?.comparisonId);
-      const expectedMatch = record.outcome === "not_run"
-        ? null : record.actualCapabilityId === card?.selectedCapabilityId;
-      if (!card || record.catalogRevision !== comparison?.catalogRevision ||
-          record.selectedCapabilityId !== card.selectedCapabilityId ||
-          record.matchesSelection !== expectedMatch ||
-          !remember(`report:${record.reportId}`)) return;
-      const at = received();
-      append({
-        source: "agent_reported", state: record.outcome,
-        capabilityId: record.actualCapabilityId, selectionId: record.selectionId,
-        comparisonId: card.comparisonId, reportId: record.reportId,
-        quality: record.quality, matchesSelection: expectedMatch, receivedAt: at,
-        ...(record.evidenceCallId ? { evidenceCallId: record.evidenceCallId } : {})
-      });
-      card.state = record.outcome;
-      card.reason = "unknown";
-      card.actualCapabilityId = record.actualCapabilityId;
-      card.actualCapabilityName = record.outcome === "not_run" ? null
-        : comparison.candidates.find(item =>
-          item.capabilityId === record.actualCapabilityId)?.name ?? record.actualCapabilityId;
-      card.quality = record.quality;
-      card.matchesSelection = expectedMatch;
-      if (card.startedAt && !card.endedAt) card.endedAt = at;
-    }
-  }
+  const adoption = createAdoptionProjection({ received, append, remember, hasSeen: key => seen.has(key) });
 
   function observe(event) {
     if (!thread || !object(event) || event.source !== "codex-observer" ||
@@ -309,6 +169,65 @@ export function createStatusProjection({
     }
   }
 
+  function acceptHook(event) {
+    if (!desktopMode || !validateHookEvent(event) || event.sessionId !== thread || event.subagent ||
+        now().getTime() - Date.parse(event.at) >= 300000) return false;
+    if (event.event === 'UserPromptSubmit') {
+      if (hookTurn === event.turnId || hookTurns.has(event.turnId) ||
+          (hookLastAt !== null && event.at < hookLastAt) ||
+          (hookRetiredAt !== null && event.at <= hookRetiredAt)) return false;
+      advanceHookTurn(event.turnId, event.at);
+      return false;
+    }
+    if (['Stop', 'Interrupt', 'SessionEnd'].includes(event.event)) {
+      if ((event.turnId === hookTurn || event.event === 'SessionEnd') &&
+          (hookLastAt === null || event.at >= hookLastAt)) {
+        hookClosed = true; hookLastAt = event.at;
+        hookCurrent = null;
+      }
+      return false;
+    }
+    if (!['PreToolUse','PostToolUse'].includes(event.event) || !event.toolUseId || !event.toolName ||
+        hookClosed || (hookTurn !== null && event.turnId !== hookTurn) ||
+        (hookTurnAt !== null && event.at < hookTurnAt) ||
+        (hookTurnAt === null && hookLastAt !== null && event.at < hookLastAt)) return false;
+    const prior = hookCalls.get(event.toolUseId);
+    if (event.event === 'PreToolUse') {
+      if (prior) return false;
+      if (hookCalls.size >= 400) { hookCapacityLimited = true; return false; }
+    } else {
+      if (!prior) {
+        // A received return without a start is not displayable, but must fence
+        // a later start for that call. Keep this memory bounded and fail closed.
+        if (hookCalls.size < 400) hookCalls.set(event.toolUseId, {state:'returned'});
+        else hookCapacityLimited = true;
+        return false;
+      }
+      if (prior.state !== 'running' || prior.toolName !== event.toolName || event.at < prior.at) return false;
+    }
+    hookTurn = event.turnId;
+    if (hookLastAt === null || event.at > hookLastAt) hookLastAt = event.at;
+    const entry = {source:'host-hook', state:event.event === 'PreToolUse' ? 'running' : 'returned',
+      capabilityId:'host.hook', threadId:thread, turnId:event.turnId, callId:event.toolUseId,
+      toolName:event.toolName, event:event.event, at:event.at, receivedAt:received(),
+      scope:'hook_thread', ordering:'hook_emission_time'};
+    hookCalls.set(event.toolUseId,entry);
+    if (!hookCurrent || entry.at >= hookCurrent.at) hookCurrent = entry;
+    append(entry);
+    return true;
+  }
+
+  function advanceHookTurn(turnId, at) {
+    if (hookTurn) hookTurns.set(hookTurn, hookTurnAt ?? hookLastAt);
+    while (hookTurns.size > 400) {
+      const [id, retiredAt] = hookTurns.entries().next().value;
+      hookTurns.delete(id);
+      hookRetiredAt = retiredAt;
+    }
+    hookTurn = turnId; hookClosed = false; hookCalls.clear(); hookLastAt = at;
+    hookTurnAt = at; hookCurrent = null; hookCapacityLimited = false;
+  }
+
   function setObserverStatus(value) {
     if (!object(value) || !thread || value.threadId !== thread) return;
     observer = {
@@ -342,12 +261,43 @@ export function createStatusProjection({
   }
 
   return {
-    accept, observe, setObserverStatus,
+    accept: adoption.accept, observe, setObserverStatus, acceptBridge, acceptHook,
+    // Manager-owned control metadata only: no historical tool replay.
+    syncHookContext(context) {
+      if (context?.turnId === hookTurn && context?.capacityLimited === true) hookCapacityLimited = true;
+      if (!desktopMode || !context || !matches(UUID, context.turnId) || !iso(context.at) ||
+          typeof context.closed !== 'boolean') return;
+      if (hookTurn !== context.turnId && !hookTurns.has(context.turnId) &&
+          (hookLastAt === null || context.at >= hookLastAt) &&
+          (hookRetiredAt === null || context.at > hookRetiredAt))
+        advanceHookTurn(context.turnId, context.at);
+      if (hookTurn === context.turnId && context.closed) { hookClosed = true; hookCurrent = null; }
+      if (hookTurn === context.turnId && context.capacityLimited === true) hookCapacityLimited = true;
+    },
     snapshot: () => structuredClone({
-      current, history, observer,
-      displayMode: desktopMode === true ? "desktop" : "advisor", hostCurrent
+      current: currentAdoption ? currentAdoption() : adoption.current(), history, observer,
+      ...(currentAdoption ? {adoptionIpcAuthenticated:false} : {}),
+      displayMode: desktopMode === true ? "desktop" : "advisor", hostCurrent,
+      ...(hookObservation || hookCurrent ? {hookCurrent: hookCurrent &&
+        now().getTime()-Date.parse(hookCurrent.receivedAt) < 300000 ? hookCurrent : null,
+        hook:{source:'host-hook', ipcAuthenticated:false, capacityLimited:hookCapacityLimited,
+        state:!hookCurrent || now().getTime()-Date.parse(hookCurrent.receivedAt) >= 300000 ? 'unverified' : 'recent_event',
+        lastEventAt:hookLastAt}} : {}),
+      ...(hasBridge ? { bridge: bridgeSnapshot() } : {})
     })
   };
+}
+
+// Cleanup is bounded even when an injected/failed resource ignores cancellation.
+async function windowCleanup(operations) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.allSettled(operations).then(outcomes => ({ cleanupFailed: outcomes.some(outcome =>
+        outcome.status === 'rejected' || outcome.value?.cleanupFailed === true) })),
+      new Promise(resolve => { timer = setTimeout(() => resolve({ cleanupFailed: true }), 4500); })
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
 export function createStatusWindow({
@@ -356,16 +306,30 @@ export function createStatusWindow({
   rendererFactory = createNativeRenderer,
   createObserver = createCodexObserver,
   onDiagnostic = message => process.stderr.write(message),
-  statusRefreshIntervalMs = 2000
+  statusRefreshIntervalMs = 2000,
+  observeHost = true,
+  requireCleanupConfirmation = false,
+  onUserClose = () => {},
+  projection: sharedProjection,
+  signal
 } = {}) {
   const thread = scope(threadId);
-  const projection = createStatusProjection({ threadId: thread, desktopMode });
+  const projection = sharedProjection ?? createStatusProjection({ threadId: thread, desktopMode });
   let renderer;
+  let creation;
+  let creationRejected = false;
   let observer;
   let starting;
   let closing;
   let stopped = false;
+  let displayed = false;
+  let userCloseReported = false;
   let timer;
+  const execution = new AbortController();
+  let cancelStart;
+  const cancelled = new Promise(resolve => { cancelStart = () => resolve({ shown: false }); });
+  const abort = () => { void close(); };
+  signal?.addEventListener('abort', abort, { once: true });
   const diagnose = () => { try { onDiagnostic(DIAGNOSTIC); } catch { /* display only */ } };
 
   function fail() {
@@ -384,14 +348,28 @@ export function createStatusWindow({
 
   function start() {
     if (starting) return starting;
-    if (stopped) return Promise.resolve();
-    starting = (async () => {
+    if (signal?.aborted) void close();
+    if (stopped) return Promise.resolve({ shown: false });
+    const initialize = (async () => {
       try {
-        renderer = await rendererFactory({ onClose: () => { void close(); } });
-        if (stopped) return;
+        creation = Promise.resolve(rendererFactory({
+          signal: execution.signal,
+          onClose: () => { void close(); },
+          onUserClose: () => {
+            if (userCloseReported) return;
+            userCloseReported = true;
+            try { onUserClose(); } finally { void close(); }
+          }
+        })).catch(error => { creationRejected = true; throw error; });
+        renderer = await creation;
+        if (stopped || execution.signal.aborted) return { shown: false };
         render();
         if (stopped) return;
-        if (thread) {
+        if (!observeHost && statusRefreshIntervalMs > 0) {
+          timer = setInterval(render, statusRefreshIntervalMs);
+          timer.unref?.();
+        }
+        if (thread && observeHost) {
           observer = createObserver({
             includeMcp: desktopMode === true,
             includeUnscopedTrace: desktopMode === true,
@@ -401,40 +379,63 @@ export function createStatusWindow({
               render();
             }
           });
-          await observer.start({ threadId: thread });
-          if (stopped) return;
-          render();
-          if (!stopped && statusRefreshIntervalMs > 0) {
-            timer = setInterval(render, statusRefreshIntervalMs);
-            timer.unref?.();
-          }
+          // Actual Shown acknowledgement is independent of the first observer read.
+          void Promise.resolve(observer.start({ threadId: thread })).then(() => {
+            if (stopped) return;
+            render();
+            if (!stopped && statusRefreshIntervalMs > 0) {
+              timer = setInterval(render, statusRefreshIntervalMs);
+              timer.unref?.();
+            }
+          }).catch(() => { if (!stopped) fail(); });
         }
-      } catch { fail(); }
+        const shown = renderer.shown ? await renderer.shown : false;
+        displayed = shown === true && !stopped && !execution.signal.aborted;
+        if ((renderer.shown || !observeHost) && !displayed && !stopped) {
+          return { shown: false, ...await close(true) };
+        }
+        return { shown: displayed };
+      } catch { if (!stopped) fail(); return { shown: false }; }
     })();
+    starting = Promise.race([initialize, cancelled]);
     return starting;
   }
 
-  function close() {
+  function close(awaitCleanup = false) {
     if (closing) return closing;
     stopped = true;
+    displayed = false;
     clearInterval(timer);
+    execution.abort();
+    if (!awaitCleanup) cancelStart();
+    signal?.removeEventListener('abort', abort);
     closing = Promise.resolve().then(async () => {
       // Stop promptly even when the initial observer read is still pending.
-      const stop = observer ? Promise.resolve().then(() => observer.stop()) : null;
-      if (starting) await starting;
-      const outcomes = await Promise.allSettled([
-        stop ?? (observer ? Promise.resolve().then(() => observer.stop()) : Promise.resolve()),
-        renderer ? Promise.resolve().then(() => renderer.close()) : Promise.resolve()
+      const result = await windowCleanup([
+        observer ? Promise.resolve().then(() => observer.stop()) : Promise.resolve(),
+        // Own and reap even a late renderer; never write to it after shutdown.
+        creation ? creation.then(async value => {
+          const result = await value.close();
+          return { cleanupFailed: requireCleanupConfirmation
+            ? result?.cleanupFailed !== false : result?.cleanupFailed === true };
+        },
+          () => undefined) : Promise.resolve()
       ]);
-      for (const outcome of outcomes) {
-        if (outcome.status === "rejected" || outcome.value?.cleanupFailed) diagnose();
-      }
-    }).catch(diagnose);
+      if (result.cleanupFailed) diagnose();
+      return result;
+    });
     return closing;
   }
 
   return {
-    start, close,
+    start, close, refresh: render, isShown: () => displayed && !stopped,
+    hasRendererOwnership: () => !!creation && !creationRejected,
+    acceptBridge(report) {
+      if (stopped) return false;
+      const accepted = projection.acceptBridge(report);
+      if (accepted) render();
+      return accepted;
+    },
     accept(name, response) {
       if (stopped) return;
       projection.accept(name, response);
@@ -444,9 +445,213 @@ export function createStatusWindow({
   };
 }
 
+export function createStatusWindowSession({ threadId, preferenceDirectory, preferenceFactory = createWindowPreference, ...options }) {
+  const preference = preferenceFactory({ threadId, directory: preferenceDirectory });
+  let adoptionInstanceId;
+  const projection = createStatusProjection({ threadId, desktopMode: options.desktopMode, now:options.now,
+    bridgeCapacityFull:options.bridgeCapacityFull, hookObservation:options.hookObservation,
+    currentAdoption:options.currentAdoption && (() => options.currentAdoption(adoptionInstanceId)) });
+  let controller, generation, starting, active, closing;
+  let pendingHide = Promise.resolve();
+  let ended = false;
+  let cleanupFailed = false;
+  const diagnose = () => {
+    try { (options.onDiagnostic ?? (message => process.stderr.write(message)))(DIAGNOSTIC); } catch { /* fixed only */ }
+  };
+  async function open(explicit, operation) {
+    const unavailable = () => ended || cleanupFailed || operation.abort.signal.aborted;
+    const neverOwned = () => ({shown:false, ...(options.requireCleanupConfirmation ? {cleanup:'no_owned'} : {})});
+    if (unavailable()) return neverOwned();
+    try {
+      await pendingHide;
+      const cleanup = await controller?.close();
+      if (cleanup?.cleanupFailed) cleanupFailed = true;
+      await pendingHide;
+      if (unavailable()) return neverOwned();
+      const state = await preference.claim(explicit, { signal: operation.abort.signal });
+      if (unavailable() || state.hidden) return neverOwned();
+      generation = state.generation;
+      const ownedGeneration = generation;
+      const owned = createStatusWindow({ ...options, threadId, projection, signal: operation.abort.signal,
+        onUserClose() {
+          if (controller !== owned || generation !== ownedGeneration) return;
+          // Queue persistence immediately; a later explicit show awaits both this and owned cleanup.
+          pendingHide = pendingHide.then(async () => {
+            if (await preference.hide(ownedGeneration) !== true) throw new Error('hide unconfirmed');
+          }).catch(() => { cleanupFailed = true; diagnose(); });
+        }
+      });
+      adoptionInstanceId = operation.adoptionInstanceId;
+      controller = owned;
+      operation.controller = owned;
+      const result = await owned.start();
+      cleanupFailed ||= result?.cleanupFailed === true;
+      const shown = !unavailable() && controller === owned && result?.shown === true;
+      if (shown) return {shown:true};
+      if (!options.requireCleanupConfirmation) return {shown:false};
+      const released = await owned.close();
+      cleanupFailed ||= released?.cleanupFailed === true;
+      return {shown:false,cleanup:!owned.hasRendererOwnership() ? 'no_owned'
+        : released?.cleanupFailed === false && !cleanupFailed ? 'confirmed' : 'unconfirmed'};
+    } catch { diagnose(); return { shown: false }; }
+  }
+  function begin(explicit, instanceId) {
+    const operation = { abort: new AbortController(), automatic: !explicit, waiters: 0, done: false,
+      adoptionInstanceId:instanceId };
+    active = operation;
+    operation.promise = Promise.resolve().then(() => open(explicit, operation)).finally(() => {
+      operation.done = true;
+      if (active === operation) active = undefined;
+    });
+    return operation;
+  }
+  function wait(operation, signal) {
+    // Each SDK request owns a waiter, not the shared operation. Only the last
+    // canceled waiter may abort the unfinished operation, including joined startup.
+    return new Promise(resolve => {
+      operation.waiters++;
+      let settled = false;
+      const finish = result => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', cancel);
+        operation.waiters--;
+        resolve(result);
+      };
+      const cancel = () => {
+        if (settled) return;
+        if (!options.requireCleanupConfirmation) {
+          finish({ shown: false });
+          if (!operation.done && operation.waiters === 0) operation.abort.abort();
+          return;
+        }
+        // Withdraw this waiter before deciding ownership. Other live waiters and
+        // an acknowledged displayed window retain their resource.
+        if (operation.waiters > 1 || operation.controller?.isShown()) {
+          finish({shown:false,cleanup:'shared'});return;
+        }
+        signal?.removeEventListener('abort', cancel);
+        settled=true;operation.waiters--;
+        operation.abort.abort();
+        void (async()=>{
+          await operation.promise;
+          const owned=operation.controller;
+          const result=await owned?.close();
+          await pendingHide;
+          cleanupFailed ||= result?.cleanupFailed === true;
+          resolve({shown:false,cleanup:owned?.hasRendererOwnership()
+            ? result?.cleanupFailed === false && !cleanupFailed ? 'confirmed' : 'unconfirmed'
+            : 'no_owned'});
+        })().catch(()=>resolve({shown:false,cleanup:'unconfirmed'}));
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      if (signal?.aborted) cancel();
+      operation.promise.then(finish);
+    });
+  }
+  function showStatusWindow({ signal, adoptionInstanceId: instanceId } = {}) {
+    if (ended || cleanupFailed || signal?.aborted) return Promise.resolve({ shown: false,
+      ...(options.requireCleanupConfirmation ? {cleanup:'no_owned'} : {}) });
+    if (controller?.isShown()) {
+      if (instanceId && instanceId !== adoptionInstanceId) {
+        adoptionInstanceId = instanceId;
+        controller.refresh();
+      }
+      return Promise.resolve({ shown: true });
+    }
+    const operation = active && !active.abort.signal.aborted ? active : begin(true, instanceId);
+    return wait(operation, signal).then(result => {
+      if (ended || signal?.aborted) return { shown: false, ...(result.cleanup ? {cleanup:result.cleanup} : {}) };
+      // A hidden/failed automatic start may be explicitly reopened. A successful
+      // one retains its controller, observer and local UI state.
+      return operation.automatic && !result.shown ? showStatusWindow({ signal, adoptionInstanceId:instanceId }) : result;
+    });
+  }
+  return {
+    start() {
+      if (ended) return Promise.resolve({ shown: false });
+      if (!starting) {
+        const operation = active ?? begin(false);
+        operation.automatic = true;
+        starting = operation.promise;
+      }
+      return starting;
+    },
+    showStatusWindow,
+    async reclaim() {
+      // Mark ownership ended synchronously before yielding. A failed cleanup stays
+      // in the manager's bounded map forever; it must never be reconstructed.
+      if (ended || cleanupFailed || active || controller?.isShown()) return false;
+      const result = await this.close();
+      return result.cleanupFailed === false;
+    },
+    close() {
+      if (closing) return closing;
+      ended = true;
+      active?.abort.abort();
+      const stop = controller?.close();
+      closing = (async () => {
+        const result = await windowCleanup([stop, starting, active?.promise,
+          Promise.resolve().then(async () => {
+            await stop;
+            // The owned pipe can deliver UserClosed while renderer.close drains it.
+            await pendingHide;
+            return controller?.close();
+          })]);
+        cleanupFailed ||= result.cleanupFailed;
+        return { cleanupFailed };
+      })();
+      return closing;
+    },
+    acceptBridge(report) {
+      if (ended) return false;
+      const accepted = projection.acceptBridge(report);
+      if (accepted) controller?.refresh();
+      return accepted;
+    },
+    accept(name, result) {
+      if (ended) return;
+      projection.accept(name, result); controller?.refresh();
+    },
+    acceptHook(event) {
+      if (ended || !controller?.isShown()) return false;
+      const accepted = projection.acceptHook(event);
+      controller.refresh();
+      return accepted;
+    },
+    syncHookContext(context) {
+      if (ended) return;
+      projection.syncHookContext(context);
+      controller?.refresh();
+    },
+    getSnapshot: () => projection.snapshot()
+  };
+}
+
+export function createWindowSignalParser(onSignal) {
+  let line = '', oversized = false;
+  return {
+    push(bytes) {
+      for (const byte of bytes) {
+        if (byte === 10) {
+          if (!oversized) {
+            if (line === 'ATC_WINDOW_SHOWN_V1' || line === 'ATC_WINDOW_SHOWN_V1\r') onSignal('shown');
+            if (line === 'ATC_WINDOW_USER_CLOSED_V1' || line === 'ATC_WINDOW_USER_CLOSED_V1\r') onSignal('user_closed');
+          }
+          line = ''; oversized = false;
+        } else if (!oversized) {
+          if (line.length >= 32) { line = ''; oversized = true; }
+          else line += String.fromCharCode(byte);
+        }
+      }
+    }
+  };
+}
+
 export async function createNativeRenderer({
-  onClose, mode = "single_chat", language = process.env.ATC_UI_LANGUAGE ?? "zh-CN"
+  onClose, onUserClose = () => {}, mode = "single_chat", language = process.env.ATC_UI_LANGUAGE ?? "zh-CN", signal
 }) {
+  signal?.throwIfAborted();
   if (language !== "en" && language !== "zh-CN") {
     throw new Error("STATUS_WINDOW_INVALID_LANGUAGE");
   }
@@ -479,16 +684,18 @@ export async function createNativeRenderer({
     try { await access(candidate); compiler = candidate; break; } catch { /* fixed fallback */ }
   }
   if (!compiler) throw new Error("STATUS_WINDOW_COMPILER_UNAVAILABLE");
+  signal?.throwIfAborted();
   await new Promise((resolve, reject) => {
     execFile(compiler, [
       "/nologo", "/target:winexe", "/codepage:65001",
       "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
       "/reference:System.Web.Extensions.dll", `/out:${executable}`, source
     ], {
-      windowsHide: true, timeout: 15000, maxBuffer: 128 * 1024, encoding: "utf8"
+      windowsHide: true, timeout: 15000, maxBuffer: 128 * 1024, encoding: "utf8", signal
     }, error => error ? reject(new Error("STATUS_WINDOW_COMPILE_FAILED")) : resolve());
   });
 
+  signal?.throwIfAborted();
   const child = spawn(executable, [], {
     windowsHide: false, stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ATC_UI_LANGUAGE: language }
@@ -499,29 +706,54 @@ export async function createNativeRenderer({
   let pending = null;
   let closing;
   let exited = false;
+  let acknowledge = () => {};
+  let shownTimer;
+  let userClosed = false;
+  let confirmedShown = false;
+  const shown = new Promise(resolve => {
+    let settled = false;
+    acknowledge = value => {
+      if (settled) return;
+      settled = true; confirmedShown = value === true; clearTimeout(shownTimer); resolve(value);
+    };
+    shownTimer = setTimeout(() => acknowledge(false), 2500);
+  });
   const exit = new Promise(resolve => {
     child.once("close", () => { exited = true; resolve(); notify(); });
   });
   function notify() {
     if (notified) return;
     notified = true;
+    acknowledge(false);
     onClose();
   }
-  child.stdout.on("data", () => {});
+  const signals = createWindowSignalParser(signal => {
+    if (signal === 'shown' && !closed && !notified) acknowledge(true);
+    if (signal === 'user_closed' && !userClosed) { userClosed = true; onUserClose(); }
+  });
+  child.stdout.on("data", bytes => signals.push(bytes));
   child.stderr.on("data", () => {});
   child.stdout.on("error", notify);
   child.stderr.on("error", notify);
   child.on("error", notify);
   child.stdin.on("error", notify);
+  if (mode === 'multi_chat') {
+    child.stdout.on('end', notify);
+    child.stdout.on('close', notify);
+    child.stderr.on('end', notify);
+    child.stderr.on('close', notify);
+    child.stdin.on('close', notify);
+  }
   child.stdin.on("drain", () => {
     blocked = false;
     if (pending !== null && !closed && !notified) {
       const line = pending;
       pending = null;
-      blocked = !child.stdin.write(line);
+      try { blocked = !child.stdin.write(line); } catch { notify(); }
     }
   });
-  return {
+  const renderer = {
+    shown,
     write(snapshot) {
       if (closed || notified) return;
       const line = `${JSON.stringify(snapshot)}\n`;
@@ -533,9 +765,17 @@ export async function createNativeRenderer({
     close() {
       if (closing) return closing;
       closed = true;
+      signal?.removeEventListener('abort', abortRenderer);
+      acknowledge(false);
       pending = null;
       closing = (async () => {
-        child.stdin.end();
+        if (!confirmedShown) {
+          // EOF grace can let an unconfirmed form show after its last waiter cancels.
+          try { child.kill(); } catch { /* only this owned child */ }
+        } else {
+          try { child.stdin.end(); }
+          catch { try { child.kill(); } catch { /* only this owned child */ } }
+        }
         let timer;
         try {
           await Promise.race([exit, new Promise(resolve => { timer = setTimeout(resolve, 1500); })]);
@@ -554,4 +794,8 @@ export async function createNativeRenderer({
       return closing;
     }
   };
+  function abortRenderer() { void renderer.close(); }
+  signal?.addEventListener('abort', abortRenderer, { once: true });
+  if (signal?.aborted) abortRenderer();
+  return renderer;
 }

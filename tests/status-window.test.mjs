@@ -9,6 +9,46 @@ const MARKER = "PRIVATE_OUTPUT_MARKER";
 const START = "2026-11-11T12:00:00.000Z";
 const END = "2026-11-11T12:00:12.000Z";
 
+test('single projection rejects unsafe bridge reports and independently expires evidence', () => {
+  let now = Date.parse(START);
+  const projection = createStatusProjection({ threadId: THREAD, now: () => new Date(now) });
+  const report = { threadId: THREAD, instanceId: randomUUID(), sequence: 1,
+    startedAt: START, sentAt: START, state: 'responsive', lastConfirmedAt: START,
+    referenceState: 'verified', lastReferenceAt: START };
+  const before = projection.snapshot();
+  for (const invalid of [{ ...report, secret: MARKER }, { ...report, threadId: randomUUID() }]) {
+    assert.equal(projection.acceptBridge(invalid), false);
+    assert.deepEqual(projection.snapshot(), before);
+  }
+  assert.equal(projection.acceptBridge(report), true);
+  assert.deepEqual(projection.snapshot().bridge, { state: 'responsive', lastConfirmedAt: START,
+    referenceState: 'verified', lastReferenceAt: START });
+  now += 16000;
+  assert.equal(projection.snapshot().bridge.state, 'unverified');
+  assert.equal(projection.snapshot().bridge.referenceState, 'unverified');
+  assert.deepEqual(projection.snapshot().history, []);
+});
+
+test('scoped bridge terminal fence rejects late notifications and exposes only the four bridge fields', () => {
+  const projection = createStatusProjection({ threadId: THREAD, now: () => new Date(START) });
+  const report = { threadId: THREAD, instanceId: randomUUID(), sequence: 1,
+    startedAt: START, sentAt: START, state: 'ended', lastConfirmedAt: START,
+    referenceState: 'unverified', lastReferenceAt: null };
+  assert.equal(projection.acceptBridge(report), true);
+  const terminal = projection.snapshot();
+  for (const invalid of [
+    { ...report, sequence: 2, state: 'responsive' },
+    { ...report, threadId: randomUUID() },
+    { ...report, instanceId: randomUUID(), source: MARKER }
+  ]) assert.equal(projection.acceptBridge(invalid), false);
+  assert.deepEqual(projection.snapshot(), terminal);
+  assert.deepEqual(Object.keys(terminal.bridge).sort(),
+    ['state', 'lastConfirmedAt', 'referenceState', 'lastReferenceAt'].sort());
+  assert.equal(terminal.bridge.state, 'ended');
+  assert.deepEqual(terminal.history, []);
+  assert.ok(!JSON.stringify(terminal).includes(MARKER));
+});
+
 function result(data) {
   const structuredContent = { controlLevel: "advice_only", ...data };
   return {
@@ -39,6 +79,25 @@ function setup(t, options = {}) {
   }
   return { advisor, projection, call, compare };
 }
+
+test("late user feedback updates only its original history and ignores duplicate delivery", t => {
+  const { projection, compare, call } = setup(t);
+  const { selectionId } = compare().selection;
+  const { report } = call("report_capability_use", {
+    selectionId, actualCapabilityId: "local_cli", outcome: "succeeded", quality: "meets_requirement"
+  });
+  const newest = compare().selection.selectionId;
+  const args = { selectionId, feedback: { reportId: report.reportId, verdict: "does_not_meet" } };
+  call("report_capability_use", args);
+  call("report_capability_use", args);
+  const { current, history } = projection.snapshot();
+  assert.equal(current.selectionId, newest);
+  assert.equal(current.userVerdict, undefined);
+  const feedback = history.filter(row => row.state === "user_feedback");
+  assert.equal(feedback.length, 1);
+  assert.equal(feedback[0].reportId, report.reportId);
+  assert.equal(feedback[0].userVerdict, "does_not_meet");
+});
 
 function status(comparison, state = "running", reason = "none", extra = {}) {
   return result({ taskStatus: {
@@ -475,6 +534,38 @@ test("controller starts scoped observer only after renderer readiness and closes
   assert.equal(fake.calls.filter(([name]) => name === "renderer.close").length, 1);
 });
 
+test('timing: false Shown reaps started renderer and observer before returning', async () => {
+  for (const failure of ['none', 'renderer', 'observer']) {
+    const fake = windowFakes({ statusRefreshIntervalMs: 0, onDiagnostic() {} });
+    fake.renderer.shown = Promise.resolve(false);
+    const rendererClose = fake.renderer.close;
+    const observerStop = fake.observer.stop;
+    fake.renderer.close = async () => {
+      await rendererClose();
+      return { cleanupFailed: failure === 'renderer' };
+    };
+    fake.observer.stop = async () => {
+      await observerStop();
+      if (failure === 'observer') throw Error('SIMULATED_STOP_FAILURE');
+    };
+    try {
+      const result = await bounded(fake.controller.start());
+      assert.equal(fake.calls.filter(([name]) => name === 'observer.start').length, 1);
+      assert.equal(fake.calls.filter(([name]) => name === 'renderer.close').length, 1,
+        'false Shown must close renderer before test cleanup');
+      assert.equal(fake.calls.filter(([name]) => name === 'observer.stop').length, 1,
+        'false Shown must stop observer before test cleanup');
+      assert.deepEqual(result, { shown: false, cleanupFailed: failure !== 'none' });
+      const count = fake.writes.length;
+      fake.controller.accept('list_capabilities', result);
+      fake.publish(hostEvent('function'));
+      await settle();
+      assert.equal(fake.writes.length, count, 'old renderer receives no accept or observer writes');
+      assert.deepEqual(await bounded(fake.controller.close()), { cleanupFailed: failure !== 'none' });
+    } finally { await bounded(fake.controller.close()); }
+  }
+});
+
 test("controller without an explicit thread never creates an observer", async () => {
   const fake = windowFakes({
     threadId: null,
@@ -557,6 +648,19 @@ test("renderer failure and write failure produce fixed diagnostics without disab
       await bounded(controller.close());
     }
   }
+});
+
+test('review: actual shown ACK does not wait for observer initialization and close stops it promptly', async () => {
+  const pending = deferred(); let stops = 0, closes = 0;
+  const controller = createStatusWindow({ threadId: THREAD, statusRefreshIntervalMs: 0,
+    rendererFactory: async () => ({ shown: Promise.resolve(true), write() {}, async close() { closes++; } }),
+    createObserver: () => ({ start: () => pending.promise, async stop() { stops++; }, getStatus: () => ({}) })
+  });
+  try {
+    assert.deepEqual(await bounded(controller.start(), 150), { shown: true });
+    assert.deepEqual(await bounded(controller.close(), 150), { cleanupFailed: false });
+    assert.equal(stops, 1); assert.equal(closes, 1);
+  } finally { pending.resolve(); await controller.close(); }
 });
 
 test("closing during pending renderer creation disposes the late renderer without starting observer", async () => {
@@ -836,5 +940,70 @@ test("desktop controller opts observer into MCP and unknown-turn traces while no
     }
     assert.equal(stops, 1);
     assert.equal(closes, 1);
+  }
+});
+
+test('multi-chat native renderer consumes fixed close markers and stream errors independently', {
+  skip: process.platform !== 'win32' ? 'requires fixed Windows compiler path validation' : false
+}, async () => {
+  const cp = (await import('node:child_process')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const { createNativeRenderer } = await import('../src/status-window.mjs');
+  const original = { spawn: cp.spawn, execFile: cp.execFile };
+  let child, closes = 0, users = 0;
+  cp.execFile = (...args) => { queueMicrotask(() => args.at(-1)(null)); };
+  cp.spawn = () => {
+    child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    let exited = false;
+    child.kill = () => { if (!exited) { exited = true; queueMicrotask(() => child.emit('close', 9)); } };
+    child.stdin.on('finish', () => child.kill());
+    return child;
+  };
+  syncBuiltinESMExports();
+  let renderer;
+  try {
+    renderer = await createNativeRenderer({ mode: 'multi_chat', onClose() { closes++; }, onUserClose() { users++; } });
+    child.stdout.write('untrusted extra data\nATC_WINDOW_USER_');
+    child.stdout.write('CLOSED_V1\r\nATC_WINDOW_USER_CLOSED_V1\n');
+    assert.equal(users, 1, 'multi-chat consumes fragmented marker once');
+    assert.equal(closes, 0, 'user signal is separate from generic stream termination');
+    child.stdout.write('ATC_WINDOW_SHOWN_V1\n');
+    assert.equal(await renderer.shown, true);
+    child.stdin.emit('error', new Error('controlled stream failure'));
+    assert.equal(closes, 1);
+    assert.equal(users, 1, 'stream error is not user intent');
+    assert.deepEqual(await renderer.close(), { cleanupFailed: false });
+    assert.equal(closes, 1, 'child close notification is idempotent');
+    for (const stream of ['stdout', 'stderr', 'stdin']) {
+      renderer = await createNativeRenderer({ mode: 'multi_chat', onClose() { closes++; }, onUserClose() { users++; } });
+      const before = closes;
+      if (stream === 'stdin') child.stdin.destroy();
+      else child[stream].end();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(closes, before + 1, `${stream} termination reports display unavailable`);
+      assert.equal(users, 1, 'generic termination never creates user intent');
+      assert.deepEqual(await renderer.close(), { cleanupFailed: false });
+    }
+    renderer = await createNativeRenderer({ mode: 'multi_chat', onClose() { closes++; } });
+    child.stdout.write('ATC_WINDOW_SHOWN_V1\n');
+    assert.equal(await renderer.shown, true);
+    child.stdin.end = () => { throw new Error('controlled shutdown write failure'); };
+    assert.deepEqual(await renderer.close(), { cleanupFailed: false }, 'shutdown write failure still reaps owned child');
+    renderer = await createNativeRenderer({ mode: 'single_chat', onClose() {} });
+    child.stdout.write('ATC_WINDOW_SHOWN_V1\n');
+    assert.equal(await renderer.shown, true);
+    assert.deepEqual(await renderer.close(), { cleanupFailed: false }, 'hosted native single renderer explicitly confirms exit');
+    renderer = await createNativeRenderer({ mode: 'single_chat', onClose() {} });
+    const hungChild = child;
+    hungChild.kill = () => {};
+    try {
+      assert.deepEqual(await renderer.close(), { cleanupFailed: true }, 'no child exit event is explicit failure, never void success');
+    } finally { hungChild.emit('close', 9); }
+  } finally {
+    if (renderer) await renderer.close();
+    cp.spawn = original.spawn; cp.execFile = original.execFile; syncBuiltinESMExports();
   }
 });

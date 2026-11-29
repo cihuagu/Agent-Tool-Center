@@ -5,7 +5,7 @@
       "name": "本地 CLI",
       "kind": "native",
       "sourceId": "local_cli",
-      "taskTypes": ["file_read", "file_search", "terminal"],
+      "taskTypes": ["file_read", "file_search", "terminal", "ui_design", "offline_html", "interactive_prototype", "png_export", "xlsx_sheet_read"],
       "availability": "not_checked",
       "execution": { "type": "host_tool", "id": "local_cli" },
       "priority": 0
@@ -15,7 +15,7 @@
       "name": "Remote Desktop Commander",
       "kind": "plugin",
       "sourceId": "remote_desktop_commander",
-      "taskTypes": ["file_read", "file_search", "terminal"],
+      "taskTypes": ["file_read", "file_search", "terminal", "xlsx_sheet_read"],
       "availability": "not_checked",
       "execution": { "type": "host_tool", "id": "remote_desktop_commander" },
       "priority": 10

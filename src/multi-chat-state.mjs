@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createBridgeState } from './bridge-state.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOOL = /^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}$/;
@@ -65,10 +66,23 @@ export function validateHookEvent(value) {
 
 export function createMultiChatState({ clock = () => new Date() } = {}) {
   const sessions = new Map();
+  const bridges = createBridgeState({ clock });
   let displayRequest = 0;
   let full = false;
 
-  function accept(event) {
+  // Display-only observation boundaries; never promote an unanchored v1 turn.
+  function retireDisplayTurn(session, at) {
+    if (session.displayTurnId) session.displayClosedTurns.set(session.displayTurnId, at);
+    while (session.displayClosedTurns.size > 400) {
+      const [id, endedAt] = session.displayClosedTurns.entries().next().value;
+      session.displayClosedTurns.delete(id);
+      session.displayRetiredAt = endedAt;
+    }
+  }
+
+  // Internal receipt: true only when a new event was retained. The public
+  // accept acknowledgement below intentionally retains its v1 semantics.
+  function acceptRecorded(event) {
     if (!validateHookEvent(event)) return false;
     let session = sessions.get(event.sessionId);
     if (!session) {
@@ -78,7 +92,7 @@ export function createMultiChatState({ clock = () => new Date() } = {}) {
           .sort((a, b) => a.lastSeen.localeCompare(b.lastSeen));
         if (!candidates.length) {
           full = true;
-          return true;
+          return false;
         }
         sessions.delete(candidates[0].sessionId);
       }
@@ -86,18 +100,21 @@ export function createMultiChatState({ clock = () => new Date() } = {}) {
         sessionId: event.sessionId, project: event.project, status: 'unknown',
         turnId: null, source: 'hook', lastSeen: event.at, toolName: null,
         toolUseId: null, history: [], closedTurns: [], seen: [], returned: [],
-        activeTools: [], uncertainTools: false,
+        activeTools: [], uncertainTools: false, turnStartedAt: null,
+        displayTurnId: null, displayCalls: new Map(), displayCapacityLimited: false,
+        displayClosedTurns: new Map(), displayRetiredAt: null, displayEndedAt: null,
+        displayFloorAt: null, displayLastAt: null,
       };
       sessions.set(event.sessionId, session);
     } else if (event.at < session.lastSeen) {
-      return true;
+      return false;
     }
 
     const key = JSON.stringify([event.event, event.turnId, event.toolUseId, event.subagent,
       ...(((event.event === 'SessionStart' || event.event === 'SessionEnd') &&
         event.turnId === null && event.toolUseId === null) ||
         (event.event === 'PermissionRequest' && event.toolUseId === null) ? [event.at] : [])]);
-    if (session.seen.includes(key)) return true;
+    if (session.seen.includes(key)) return false;
     session.seen.push(key);
     if (session.seen.length > 200) session.seen.shift();
     session.lastSeen = event.at;
@@ -107,11 +124,19 @@ export function createMultiChatState({ clock = () => new Date() } = {}) {
     const current = event.turnId && event.turnId === session.turnId;
     const closed = event.turnId && session.closedTurns.includes(event.turnId);
     if (event.event === 'UserPromptSubmit' && !event.subagent && !closed) {
+      if (session.displayTurnId !== event.turnId) {
+        retireDisplayTurn(session, event.at);
+        session.displayTurnId = event.turnId;
+        session.displayCalls.clear(); session.displayCapacityLimited = false;
+        session.displayEndedAt = null; session.displayFloorAt = event.at;
+        session.displayLastAt = event.at;
+      }
       if (session.turnId && session.turnId !== event.turnId) {
         session.closedTurns.push(session.turnId);
         if (session.closedTurns.length > 64) session.closedTurns.shift();
       }
       session.turnId = event.turnId;
+      session.turnStartedAt = event.at;
       session.status = 'running';
       session.toolName = null;
       session.toolUseId = null;
@@ -175,6 +200,12 @@ export function createMultiChatState({ clock = () => new Date() } = {}) {
         }
       }
     }
+    if (!event.subagent && ['Stop','Interrupt'].includes(event.event) &&
+        event.turnId === session.displayTurnId && session.displayEndedAt === null &&
+        (session.displayLastAt === null || event.at >= session.displayLastAt)) {
+      session.displayEndedAt = event.at;
+      retireDisplayTurn(session, event.at);
+    }
     session.history.push({
       event: event.event, at: event.at, toolName: event.toolName, toolUseId: event.toolUseId,
     });
@@ -184,7 +215,9 @@ export function createMultiChatState({ clock = () => new Date() } = {}) {
 
   function snapshot() {
     const now = clock();
-    const items = [...sessions.values()].map(({ closedTurns, seen, returned, activeTools, uncertainTools, ...session }) => ({
+    const items = [...sessions.values()].map(({ closedTurns, seen, returned, activeTools, uncertainTools,
+      turnStartedAt, displayTurnId, displayCalls, displayCapacityLimited,
+      displayClosedTurns, displayRetiredAt, displayEndedAt, displayFloorAt, displayLastAt, ...session }) => ({
       ...session,
       status: ACTIVE.has(session.status) && now.getTime() - Date.parse(session.lastSeen) >= STALE_MS
         ? 'unknown' : session.status,
@@ -195,5 +228,65 @@ export function createMultiChatState({ clock = () => new Date() } = {}) {
     });
   }
 
-  return { accept, snapshot, display() { displayRequest += 1; } };
+  function accept(event) {
+    if (!validateHookEvent(event)) return false;
+    acceptRecorded(event);
+    return true;
+  }
+
+  return { accept, acceptRecorded, snapshot,
+    // Separate bounded receipts for the single-window path. Record even while
+    // no bridge/window is available, so recovery cannot replay missed tools.
+    acceptHookToolReceipt(event) {
+      if (!validateHookEvent(event) || event.subagent || !event.toolUseId || !event.toolName ||
+          !['PreToolUse','PostToolUse'].includes(event.event)) return false;
+      const session = sessions.get(event.sessionId);
+      if (!session || session.closedTurns.includes(event.turnId) ||
+          session.displayClosedTurns.has(event.turnId) ||
+          (session.displayRetiredAt && event.at <= session.displayRetiredAt) ||
+          (session.turnId !== null && session.turnId !== event.turnId) ||
+          (session.turnStartedAt && event.at < session.turnStartedAt) ||
+          clock().getTime()-Date.parse(event.at) >= STALE_MS) return false;
+      if (session.displayTurnId === null) session.displayTurnId = event.turnId;
+      if (session.displayTurnId !== event.turnId && session.displayEndedAt !== null &&
+          event.at > session.displayEndedAt) {
+        // Equal emission timestamps cannot establish which side of the end
+        // an unanchored tool belongs to. Require the next millisecond.
+        session.displayFloorAt = new Date(Date.parse(session.displayEndedAt) + 1).toISOString();
+        session.displayTurnId = event.turnId; session.displayEndedAt = null;
+        session.displayCalls.clear(); session.displayCapacityLimited = false;
+        session.displayLastAt = null;
+      }
+      if (session.displayTurnId !== event.turnId) return false;
+      if (session.displayFloorAt && event.at < session.displayFloorAt) return false;
+      const prior = session.displayCalls.get(event.toolUseId);
+      if (event.event === 'PreToolUse' && prior) return false;
+      if (event.event === 'PostToolUse' && prior &&
+          (prior.event === 'PostToolUse' || prior.toolName !== event.toolName || event.at < prior.at)) return false;
+      if (!prior && session.displayCalls.size >= 400) {
+        session.displayCapacityLimited = true; return false;
+      }
+      session.displayCalls.set(event.toolUseId,{event:event.event,toolName:event.toolName,at:event.at});
+      if (session.displayLastAt === null || event.at > session.displayLastAt) session.displayLastAt = event.at;
+      return true;
+    },
+    hookContext(sessionId) {
+      const session = sessions.get(sessionId);
+      return session ? { turnId:session.turnId ?? session.displayTurnId,
+        at:session.turnId ? session.turnStartedAt : session.displayFloorAt ?? session.displayEndedAt,
+        closed:session.closedTurns.includes(session.turnId) || session.displayEndedAt !== null,
+        capacityLimited:session.displayCapacityLimited } : null;
+    },
+    hookToolInScope(event) {
+      const session = sessions.get(event.sessionId);
+      return !!session && !session.closedTurns.includes(event.turnId) &&
+        (session.turnId === null || session.turnId === event.turnId) &&
+        (!session.turnStartedAt || event.at >= session.turnStartedAt) &&
+        clock().getTime()-Date.parse(event.at) < STALE_MS;
+    },
+    acceptBridge: bridges.accept, activeBridgeReports: bridges.activeReports,
+    bridgeCapacityFull: bridges.capacityFull,
+    displaySnapshot: () => ({ ...snapshot(), version: 2, bridges: bridges.snapshot(),
+      bridgeCapacityFull: bridges.capacityFull() }),
+    display() { displayRequest += 1; } };
 }

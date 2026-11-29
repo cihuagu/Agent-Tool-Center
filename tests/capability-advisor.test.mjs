@@ -97,6 +97,31 @@ function assertSelection(selection, comparison, selected, source) {
   assert.equal(selection.selectionSource, source);
 }
 
+test("user feedback can disagree with the immutable agent report for the same artifact", t => {
+  const instance = advisor(t);
+  const { selectionId } = success(compare(instance)).selection;
+  const adoption = () => success(report(instance, selectionId, "local_cli", { quality: "meets_requirement" }));
+  const original = adoption();
+  const feedback = { reportId: original.report.reportId, verdict: "does_not_meet", artifactSha256: "ab".repeat(32) };
+  const send = (args, target = instance) => target.dispatch({ name: "report_capability_use", arguments: args });
+  const args = { selectionId, feedback };
+  denied(send({ ...args, outcome: "succeeded" }), 400);
+  denied(send({ selectionId, feedback: { ...feedback, text: MARKER } }), 400);
+  denied(send({ selectionId, feedback: { ...feedback, artifactSha256: MARKER } }), 400);
+  denied(send({ selectionId, feedback: { ...feedback, reportId: UNKNOWN_ID } }), 404);
+  denied(send(args, advisor(t)), 404);
+  const answer = success(send(args));
+  assert.equal(answer.feedback.verification, "agent_reported_user_feedback");
+  assert.equal(answer.feedback.verdict, "does_not_meet");
+  assert.equal(answer.feedback.artifactSha256, feedback.artifactSha256);
+  assert.deepEqual(success(send(args)), answer);
+  assert.deepEqual(adoption(), original);
+  denied(send({ selectionId, feedback: { ...feedback, verdict: "meets_requirement" } }), 409);
+  const nextId = success(compare(instance)).selection.selectionId;
+  const skipped = success(report(instance, nextId, null, { outcome: "not_run" })).report;
+  denied(send({ selectionId: nextId, feedback: { reportId: skipped.reportId, verdict: "meets_requirement" } }), 422);
+});
+
 test("denies unknown tools, malformed envelopes, and non-object metadata without echoing input", async t => {
   const instance = advisor(t);
   const valid = {

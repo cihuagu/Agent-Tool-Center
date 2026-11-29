@@ -7,9 +7,10 @@ import { fileURLToPath } from "node:url";
 
 const project = fileURLToPath(new URL("../", import.meta.url));
 const scenarios = [
-  "terminal-groups", "source-identities", "host-scope-identities", "anonymous-rows",
+  "bridge-inputs", "terminal-groups", "source-identities", "host-scope-identities", "anonymous-rows",
   "terminal-summaries", "restore-latest-and-input", "close-path",
-  "layout-normal", "layout-controlled-150-percent"
+  "layout-normal", "layout-controlled-150-percent", "hook-terminal-groups", "hook-capacity-and-clear",
+  "layout-native-refresh", "approved-desktop", "desktop-actions", "copy-and-row-identity"
 ];
 
 const probeSource = String.raw`
@@ -17,6 +18,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -249,6 +252,43 @@ internal static class Probe {
                     "observation coverage retained");
             }
     }
+    static void HookGroups(Form form) {
+        Dictionary<string, object> pre = Host("HOOK_PRE", "running", "SIMULATED_HOOK_CALL");
+        Dictionary<string, object> post = Host("HOOK_POST", "returned", "SIMULATED_HOOK_CALL");
+        foreach (Dictionary<string, object> row in new Dictionary<string, object>[] { pre, post }) {
+            row["source"] = "host-hook"; row["capabilityId"] = "host.hook"; row["scope"] = "hook_thread";
+        }
+        Dictionary<string, object> snapshot = Snapshot(pre, post, Agent("KEEP_AGENT", "waiting", "SIMULATED_AGENT"));
+        snapshot["displayMode"] = "desktop"; snapshot["hostCurrent"] = null; snapshot["hookCurrent"] = post;
+        Apply(form, snapshot);
+        Present(History(form), "HOOK_PRE", true); Present(History(form), "HOOK_POST", true);
+        Toggle(form, true);
+        Present(History(form), "HOOK_PRE", false); Present(History(form), "HOOK_POST", false);
+        Present(History(form), "KEEP_AGENT", true);
+        Check(Field<Label>(form, "task").Text.Contains(L("hidden", "已隐藏")), "Hook terminal summary hides");
+        Toggle(form, false); Present(History(form), "HOOK_PRE", true); Present(History(form), "HOOK_POST", true);
+    }
+    static void HookCapacity(Form form) {
+        Dictionary<string, object> pre = Host("HOOK_CAPACITY", "running", "SIMULATED_HOOK_CAPACITY");
+        pre["source"] = "host-hook";
+        Dictionary<string, object> snapshot = Snapshot(pre);
+        snapshot["displayMode"] = "desktop"; snapshot["hostCurrent"] = null;
+        snapshot["hookCurrent"] = pre;
+        snapshot["hook"] = new Dictionary<string, object> {
+            { "state", "recent_event" }, { "capacityLimited", true }, { "lastEventAt", "SIMULATED_TIME" }
+        };
+        Apply(form, snapshot);
+        string detail = Field<Label>(form, "hookStatus").Text;
+        Check(detail.Contains(L("capacity", "容量")) && detail.Contains(L("next turn", "下一轮")),
+            "capacity limitation and recovery must be rendered in actual window controls");
+        snapshot["hookCurrent"] = null;
+        Apply(form, snapshot);
+        Present(Summary(form), "HOOK_CAPACITY", false);
+        Present(History(form), "HOOK_CAPACITY", true);
+        ((Dictionary<string, object>)snapshot["hook"])["capacityLimited"] = false;
+        Apply(form, snapshot);
+        Check(!Field<Label>(form, "hookStatus").Text.Contains(L("capacity", "容量")), "recovered capacity clears warning");
+    }
     static void Restore(Form form) {
         Dictionary<string, object> first = Snapshot(
             Agent("FIRST_DONE", "succeeded", "SIMULATED_FIRST_DONE"),
@@ -299,21 +339,15 @@ internal static class Probe {
         Button expand = Field<Button>(form, "expand");
         Check(hide.Text == L("Hide ended", "隐藏已结束"), "localized hideEnded label");
         Check(close.Text == L("Close window", "关闭浮窗"), "localized closeWindow label");
-        if (scaled) {
-            form.AutoScaleMode = AutoScaleMode.None;
-            form.Scale(new SizeF(1.5F, 1.5F));
-            form.Font = new Font(form.Font.FontFamily, form.Font.Size * 1.5F);
-        }
-        List<Control> bottom = new List<Control>();
-        foreach (Control control in form.Controls)
-            if (control is CheckBox || control is Button) bottom.Add(control);
+        SetDpi(form, scaled ? 144 : 96);
+        List<Control> bottom = new List<Control> { Field<CheckBox>(form, "top"), hide, expand, close };
         Check(bottom.Count >= 4, "top, hide, close and expand controls retained");
         for (int phase = 0; phase < 3; phase++) {
             form.PerformLayout();
             foreach (Control control in bottom) {
                 Check(control.Enabled, "bottom control enabled: " + control.Text);
                 Check(form.ClientRectangle.Contains(control.Bounds), "bottom control contained: " + control.Text);
-                int chrome = control is CheckBox ? 24 : 12;
+                int chrome = (control is CheckBox ? 24 : 12) * (scaled ? 3 : 2) / 2;
                 Size needed = TextRenderer.MeasureText(control.Text, control.Font,
                     new Size(Math.Max(1, control.ClientSize.Width - control.Padding.Horizontal - chrome), Int32.MaxValue),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.TextBoxControl);
@@ -339,6 +373,398 @@ internal static class Probe {
         Toggle(form, false);
         Present(History(form), "LAYOUT_ENDED", true);
     }
+    static Color PaintedFill(Button button) {
+        using (var bitmap = new Bitmap(button.Width, button.Height))
+        using (var graphics = Graphics.FromImage(bitmap)) {
+            button.GetType().GetMethod("OnPaint", Private).Invoke(button,
+                new object[] { new PaintEventArgs(graphics, button.ClientRectangle) });
+            return bitmap.GetPixel(10, button.Height / 2);
+        }
+    }
+    static void DesktopActions(Form form) {
+        Button toggle = Field<Button>(form, "expand"), close = Field<Button>(form, "closeWindow");
+        Check(toggle.ForeColor != Color.White && close.ForeColor == Color.White, "standalone primary close");
+        var snapshot = Snapshot(); snapshot["displayMode"] = "desktop";
+        Apply(form, snapshot);
+        Check(toggle.ForeColor == Color.White && close.BackColor == Color.White &&
+            close.FlatAppearance.BorderColor != close.BackColor, "desktop primary toggle and outlined close");
+        Check(PaintedFill(toggle).ToArgb() == toggle.BackColor.ToArgb(), "normal native paint fills toggle");
+        var type = toggle.GetType();
+        type.GetMethod("OnMouseEnter", Private).Invoke(toggle, new object[] { EventArgs.Empty });
+        Check(PaintedFill(toggle).ToArgb() == toggle.FlatAppearance.MouseOverBackColor.ToArgb(),
+            "hover paints distinct fill");
+        type.GetMethod("OnMouseDown", Private).Invoke(toggle,
+            new object[] { new MouseEventArgs(MouseButtons.Left, 1, 10, 10, 0) });
+        Check(PaintedFill(toggle).ToArgb() == toggle.FlatAppearance.MouseDownBackColor.ToArgb(),
+            "press paints distinct fill");
+        type.GetMethod("OnMouseUp", Private).Invoke(toggle,
+            new object[] { new MouseEventArgs(MouseButtons.Left, 1, 10, 10, 0) });
+        type.GetMethod("OnMouseLeave", Private).Invoke(toggle, new object[] { EventArgs.Empty });
+        Check(PaintedFill(toggle).ToArgb() == toggle.BackColor.ToArgb(), "normal fill restored on exit");
+        Check(toggle.TabStop && close.TabStop && form.GetNextControl(toggle, true) == close,
+            "toggle and close retain native keyboard focus order");
+        var palette = form.GetType().GetMethod("ApplyPalette", Private);
+        palette.Invoke(form, new object[] { true });
+        foreach (Button button in new[] { toggle, close })
+            Check(button.BackColor == SystemColors.Control && button.ForeColor == SystemColors.ControlText &&
+                button.FlatAppearance.BorderColor == SystemColors.WindowText, "high contrast uses system button colors");
+        palette.Invoke(form, new object[] { false });
+        snapshot["displayMode"] = "advisor"; Apply(form, snapshot);
+        Check(toggle.ForeColor != Color.White && close.ForeColor == Color.White, "primary close restored in standalone");
+    }
+    static void ApprovedDesktop(Form form) {
+        var pre = Host("APPROVED_TOOL", "running", "SIMULATED_FULL_CALL_ID");
+        pre["source"] = "host-hook"; pre["event"] = "PreToolUse";
+        pre["at"] = "2026-11-19T01:08:41.000Z";
+        var post = new Dictionary<string, object>(pre);
+        post["state"] = "returned"; post["event"] = "PostToolUse";
+        post["at"] = "2026-11-19T01:08:42.000Z";
+        var snapshot = Snapshot(post, pre);
+        snapshot["displayMode"] = "desktop"; snapshot["hookCurrent"] = post;
+        Apply(form, snapshot);
+        Check(form.Text == L("Single chat", "单聊浮窗"), "approved title");
+        Label tool = Field<Label>(form, "task");
+        Panel card = tool.Parent as Panel;
+        Check(card != null && card.BackColor.B > card.BackColor.R && tool.Left > 0, "pale blue inset call card");
+        Check(tool.Text == "SIMULATED_APPROVED_TOOL", "exact tool name");
+        int width = form.Width;
+        Point anchor = tool.Location;
+        Click(Field<Button>(form, "expand"));
+        Panel timeline = Field<Panel>(form, "timeline");
+        Check(form.Width == width && tool.Location == anchor, "toggle preserves width and card");
+        Check(timeline.Height > 0 && timeline.Top >= Field<Label>(form, "observer").Bottom &&
+            timeline.Bottom <= Field<Button>(form, "expand").Top, "timeline between source and footer");
+        string rows = "";
+        foreach (Control row in timeline.Controls)
+            foreach (Control label in row.Controls) rows += label.Text + "\n";
+        Check(rows.IndexOf("PostToolUse", StringComparison.Ordinal) >= 0 &&
+            rows.IndexOf("PreToolUse", StringComparison.Ordinal) > rows.IndexOf("PostToolUse", StringComparison.Ordinal),
+            "latest-first actual Hook event types");
+        Check(rows.Contains("SIMULATED_FULL_CALL_ID") &&
+            rows.Contains(L("Call returned", "调用已返回")) && rows.Contains(L("Call started", "开始调用")),
+            "localized actions and full call ID are rendered");
+        string local = DateTimeOffset.Parse((string)post["at"], CultureInfo.InvariantCulture)
+            .ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+        Check(rows.Contains(local) && Field<Label>(form, "callTime").Text == local,
+            "timeline and card show local event time");
+        Check(timeline.AutoScroll && timeline.TabStop, "timeline is an independently scrollable native viewport");
+        TextBox details = Field<TextBox>(form, "history");
+        Check(details.Height == 0, "verbose details are secondary");
+        Click(Field<Button>(form, "details"));
+        Check(details.ReadOnly && details.Height > 0 && timeline.Height > 0,
+            "details are copyable without replacing the timeline");
+        Click(Field<Button>(form, "details"));
+        Check(History(form).Contains((string)post["at"]), "exact source instant remains copyable");
+        Toggle(form, true);
+        Check(timeline.Controls.Count == 0 && Field<Label>(form, "timelineEmpty").Height > 0,
+            "ended Hook group filtered from timeline and replaced with the empty state");
+        var observer = Host("OBSERVER_UNKNOWN_TIME", "returned", "SIMULATED_OBSERVED_CALL");
+        observer["at"] = "3"; observer["receivedAt"] = post["at"];
+        snapshot["hostCurrent"] = observer; snapshot["hookCurrent"] = null;
+        snapshot["history"] = new[] { observer, pre, post };
+        Toggle(form, false);
+        Apply(form, snapshot);
+        Check(Field<Label>(form, "callTime").Text == "", "card never invents a source time from a receipt or malformed date");
+        Control last = timeline.Controls[2];
+        string observerTime = last.Controls[0].Text;
+        string warning = L("IPC unauthenticated", "IPC 未认证");
+        Check(Field<Label>(form, "hookStatus").Text.Contains(warning) && History(form).Contains(warning) &&
+            !Field<Label>(form, "status").Text.Contains(warning), "mixed sources retain the full Hook warning once in summary and also in details");
+        foreach (Control row in timeline.Controls)
+            foreach (Control label in row.Controls)
+                Check(!label.Text.Contains(warning), "timeline rows use short source labels");
+        Control latestRow = timeline.Controls[0];
+        Check(latestRow.Controls[4].Bounds.IntersectsWith(new Rectangle(
+                latestRow.Controls[4].Left, latestRow.Controls[1].Top,
+                latestRow.Controls[4].Width, latestRow.Controls[1].Height)),
+            "tool and event state share a line for a regular row");
+        Check(observerTime == "" && last.Controls[2].Text == L("Observer", "观察器"),
+            "undated observer row is distinguishable from actual Hook events");
+        Click(Field<Button>(form, "expand"));
+        Check(form.Width == width && timeline.Height == 0, "collapse leaves card width and releases timeline");
+        string longTool = "SIMULATED_" + new string('x', 118);
+        observer["toolName"] = longTool;
+        Apply(form, snapshot);
+        Check(tool.Text == longTool && tool.Height > tool.Font.Height * 2,
+            "long unbroken exact tool name wraps across multiple lines");
+        // Give the owned control tree a short working area at 200% without
+        // changing monitor settings. The timeline and outer window scroll independently.
+        typeof(Control).GetMethod("CreateControl", Private, null, new Type[] { typeof(bool) }, null)
+            .Invoke(form, new object[] { true });
+        SetDpi(form, 192);
+        Rectangle area = Screen.FromControl(form).WorkingArea;
+        Rectangle shortArea = new Rectangle(area.Left, area.Top, area.Width, Math.Min(area.Height, 610));
+        MethodInfo layout = form.GetType().GetMethod("LayoutSummaryIn", Private);
+        width = form.Width;
+        var many = new List<Dictionary<string, object>>();
+        for (int i = 0; i < 12; i++) {
+            var row = new Dictionary<string, object>(pre);
+            row["callId"] = "SIMULATED_SHORT_" + i;
+            many.Add(row);
+        }
+        snapshot["history"] = many.ToArray();
+        snapshot["hookCurrent"] = pre;
+        Click(Field<Button>(form, "expand"));
+        for (int refresh = 0; refresh < 4; refresh++) {
+            snapshot["history"] = many.GetRange(refresh, many.Count - refresh).ToArray();
+            Apply(form, snapshot);
+            layout.Invoke(form, new object[] { shortArea });
+            form.PerformLayout();
+            Check(shortArea.Contains(form.Bounds) && form.Width == width && !form.HorizontalScroll.Visible,
+                "short 200 percent desktop refresh remains bounded and stable");
+            Check(timeline.VerticalScroll.Visible && !timeline.HorizontalScroll.Visible,
+                "long desktop timeline has vertical scrolling without horizontal overflow");
+            timeline.AutoScrollPosition = new Point(0, timeline.VerticalScroll.Maximum);
+            Check(timeline.AutoScrollPosition.Y < 0, "timeline can reach older calls");
+            form.AutoScrollPosition = new Point(0, form.VerticalScroll.Maximum);
+            Check(form.ClientRectangle.Contains(Field<Button>(form, "closeWindow").Bounds),
+                "outer short viewport can reach the close action");
+        }
+    }
+    static void CopyAndRows(Form form) {
+        var first = Host("EXACT_TOOL", "returned", "SIMULATED_exact:ID/1");
+        var second = Host("EXACT_TOOL", "running", "SIMULATED_exact:ID/2");
+        var snapshot = Snapshot(first, second);
+        snapshot["displayMode"] = "desktop";
+        snapshot["hostCurrent"] = second;
+        string copied = null; int writes = 0;
+        form.GetType().GetField("clipboardWriter", Private).SetValue(form,
+            new Action<string>(delegate(string value) { copied = value; writes++; }));
+        Button copy = Field<Button>(form, "copyId");
+        Click(copy);
+        Check(writes == 0, "standalone has no copy source");
+        Apply(form, snapshot);
+        Check(copy.Text == L("Copy ID", "复制 ID") && copy.TabStop && copy.Enabled,
+            "localized keyboard accessible copy control");
+        Rectangle buttonBounds = copy.Bounds;
+        form.GetType().GetField("clipboardWriter", Private).SetValue(form,
+            new Action<string>(delegate(string value) { throw new ExternalException("SIMULATED_BUSY"); }));
+        Click(copy);
+        Check(copy.Text == L("Busy · Retry", "剪贴板忙 · 重试"), "busy never claims success");
+        form.GetType().GetField("clipboardWriter", Private).SetValue(form,
+            new Action<string>(delegate(string value) { copied = value; writes++; }));
+        Click(copy);
+        Check(copied == (string)second["callId"] && writes == 1 &&
+            copy.Text == L("Copied", "已复制"), "explicit exact displayed ID copied");
+        Check(copy.Bounds == buttonBounds,
+            "feedback does not move or resize controls");
+        form.GetType().GetField("copyFeedbackUntil", Private).SetValue(form, DateTime.UtcNow.AddSeconds(-1));
+        typeof(Timer).GetMethod("OnTick", Private).Invoke(Field<Timer>(form, "timer"), new object[] { EventArgs.Empty });
+        Check(copy.Text == L("Copy ID", "复制 ID"), "copy feedback expires inline");
+        Click(copy);
+        second["callId"] = "SIMULATED_changed"; Apply(form, snapshot);
+        Check(copy.Text == L("Copy ID", "复制 ID"), "ID change clears feedback");
+        Click(copy); Check(copied == "SIMULATED_changed", "changed ID is the copy source");
+        Click(Field<Button>(form, "expand"));
+        Panel timeline = Field<Panel>(form, "timeline");
+        Check(timeline.Controls.Count == 2, "actual rendered timeline rows");
+        foreach (Control row in timeline.Controls) {
+            bool exact = false, id = false, source = false;
+            foreach (Control label in row.Controls) {
+                if (label.Text == "SIMULATED_EXACT_TOOL") exact = label.Font.Bold;
+                id |= label.Text.StartsWith("SIMULATED_exact:") || label.Text == "SIMULATED_changed";
+                source |= label.Text.Contains(L("Observer", "观察器"));
+            }
+            Check(exact && id && source, "each same-tool row emphasizes exact tool and retains ID and source");
+        }
+        second["state"] = "returned"; Apply(form, snapshot); Toggle(form, true);
+        Check(!copy.Enabled && copy.Text == L("Copy ID", "复制 ID"), "hidden ID disables copying and clears feedback");
+        Click(copy); Check(writes == 3, "hidden ID cannot invoke writer");
+        Toggle(form, false); second["callId"] = ""; Apply(form, snapshot);
+        Click(copy); Check(!copy.Enabled && writes == 3, "empty ID cannot invoke writer");
+        second["at"] = "2026-11-19T01:08:42.000Z";
+        Click(Field<Button>(form, "expand"));
+        string regularId = "SIMULATED-0116-5d82-41ca-bf8b-83e02aa80f4e";
+        string longId = "SIMULATED_" + new string('x', 140);
+        var palette = form.GetType().GetMethod("ApplyPalette", Private);
+        Panel card = Field<Panel>(form, "callCard");
+        foreach (int dpi in new int[] { 96, 144, 192 }) {
+            SetDpi(form, dpi);
+            foreach (string value in new string[] { regularId, longId }) {
+                second["callId"] = value;
+                Apply(form, snapshot);
+                Label idLabel = Field<Label>(form, "capabilities"), time = Field<Label>(form, "callTime");
+                Check(idLabel.Text == value && time.Text.Length == 8 &&
+                    card.ClientRectangle.Contains(copy.Bounds) && card.ClientRectangle.Contains(time.Bounds) &&
+                    !idLabel.Bounds.IntersectsWith(copy.Bounds) && !idLabel.Bounds.IntersectsWith(time.Bounds) &&
+                    !copy.Bounds.IntersectsWith(time.Bounds), "full ID, copy and time fit without overlap at " + dpi);
+                if (value == regularId) {
+                    Check(copy.Left > idLabel.Right && copy.Top <= idLabel.Top && copy.Bottom >= idLabel.Bottom,
+                        "regular ID shares its row with copy at " + dpi);
+                    Check(form.ClientSize.Height * 96 / dpi < 330, "typical compact height below 330 logical pixels");
+                    if (dpi == 192)
+                        Check(form.Height < 700, "200% compact fixture outer height is below 700 physical pixels");
+                } else {
+                    Check(idLabel.Height > idLabel.Font.Height * 2, "long ID wraps at " + dpi);
+                }
+                foreach (string caption in new string[] { copy.Text, L("Busy · Retry", "剪贴板忙 · 重试") }) {
+                    Size needed = TextRenderer.MeasureText(caption, copy.Font);
+                    Check(needed.Width <= copy.Width - copy.Padding.Horizontal && needed.Height <= copy.Height,
+                        "both copy captions fit at " + dpi);
+                }
+            }
+        }
+        Check(form.GetNextControl(Field<Label>(form, "callTime"), true) == copy &&
+            copy.TabStop && copy.AccessibleName.Length > 0 && copy.AccessibleDescription.Length > 0,
+            "copy participates in native keyboard navigation with an informative accessible name");
+        palette.Invoke(form, new object[] { true });
+        Check(copy.ForeColor == SystemColors.ControlText && copy.BackColor == SystemColors.Control &&
+            Field<Label>(form, "capabilities").ForeColor == SystemColors.WindowText,
+            "copy and ID use system colors in high contrast");
+        palette.Invoke(form, new object[] { false });
+        snapshot["displayMode"] = "advisor"; Apply(form, snapshot);
+        Click(copy); Check(!copy.Enabled && writes == 3, "standalone cannot copy descriptive summary");
+    }
+    static void BridgeInputs(Form form) {
+        Dictionary<string, object> snapshot = Snapshot();
+        Func<string, object> parse = delegate(string text) { return AgentStatusWindow.ParseSnapshot(text); };
+        Check(parse(Json.Serialize(snapshot)) != null, "SIMULATED old input accepted");
+        Dictionary<string, object> bridge = new Dictionary<string, object> {
+            { "state", "responsive" }, { "lastConfirmedAt", "2026-11-14T00:00:00Z" },
+            { "referenceState", "unverified" }, { "lastReferenceAt", null }
+        };
+        snapshot["bridge"] = bridge;
+        Check(parse(Json.Serialize(snapshot)) != null, "SIMULATED valid bridge accepted");
+        foreach (string key in new string[] { "state", "referenceState", "lastConfirmedAt", "lastReferenceAt" }) {
+            object original = bridge[key];
+            foreach (object invalid in new object[] { 1, true, new object[] {}, "malicious\nvalue" }) {
+                bridge[key] = invalid;
+                Check(parse(Json.Serialize(snapshot)) == null, "SIMULATED rejects invalid " + key);
+            }
+            bridge.Remove(key); Check(parse(Json.Serialize(snapshot)) == null, "SIMULATED rejects missing " + key);
+            bridge[key] = original;
+        }
+        bridge["extra"] = "SIMULATED";
+        Check(parse(Json.Serialize(snapshot)) == null, "SIMULATED rejects extra key"); bridge.Remove("extra");
+        bridge["lastConfirmedAt"] = "2026-02-30T00:00:00Z";
+        Check(parse(Json.Serialize(snapshot)) == null, "SIMULATED rejects impossible date");
+        snapshot["bridge"] = null; Check(parse(Json.Serialize(snapshot)) == null, "SIMULATED rejects null bridge");
+        snapshot.Remove("bridge");
+        string json = Json.Serialize(snapshot);
+        Check(parse(json + new string(' ', 102400 - Encoding.UTF8.GetByteCount(json) - 1)) != null, "SIMULATED exact byte frame accepted");
+        Check(parse(json + new string(' ', 102400)) == null, "SIMULATED oversized frame rejected");
+    }
+    static void SetDpi(Form form, int dpi) {
+        form.GetType().GetMethod("ApplyDpi", Private).Invoke(form, new object[] { dpi });
+        Check(form.AutoScaleMode == AutoScaleMode.None, "only explicit scaling is active");
+        Check(Math.Abs(form.Font.Size - 13F * dpi / 96) < 0.01F && form.Font.Unit == GraphicsUnit.Pixel,
+            "body font scaled from a 96 DPI baseline");
+        Check(Field<Button>(form, "expand").Height == 34 * dpi / 96, "explicit footer geometry");
+    }
+    static void NativeRefreshLayout(Form form) {
+        // Create the real control tree without showing the form or starting its stdin reader.
+        typeof(Control).GetMethod("CreateControl", Private, null, new Type[] { typeof(bool) }, null)
+            .Invoke(form, new object[] { true });
+        SetDpi(form, 144);
+        form.PerformLayout();
+        Rectangle area = Screen.FromControl(form).WorkingArea;
+        Button expand = Field<Button>(form, "expand");
+        TextBox history = Field<TextBox>(form, "history");
+        int width = form.Width;
+        form.Location = new Point(area.Right - width, area.Bottom - form.Height);
+        var shortState = Snapshot();
+        var longState = Snapshot();
+        var current = (Dictionary<string, object>)longState["current"];
+        const string check = "核对当前聊天的助手连接状态与本机工具调用元数据，验证显示结果和权限边界。";
+        string detail = check + check + check + check;
+        current["taskLabel"] = detail;
+        current["selectedCapabilityName"] = detail;
+        current["actualCapabilityName"] = detail;
+        current["switchFromName"] = detail;
+        longState["bridge"] = new Dictionary<string, object> {
+            { "state", "multiple" }, { "lastConfirmedAt", "2026-11-19T00:00:00.000Z" },
+            { "referenceState", "verified" }, { "lastReferenceAt", "2026-11-19T00:00:00.000Z" }
+        };
+        longState["hook"] = new Dictionary<string, object> {
+            { "state", "recent_event" }, { "capacityLimited", true }, { "lastEventAt", "2026-11-19T00:00:00.000Z" }
+        };
+        for (int i = 0; i < 12; i++) {
+            Apply(form, i % 2 == 0 ? longState : shortState);
+            form.PerformLayout();
+            Check(area.Contains(form.Bounds), "compact frame escaped working area at refresh " + i);
+            Check(form.Width == width && !form.HorizontalScroll.Visible,
+                "refresh " + i + " outer width " + form.Width + " vs " + width +
+                ", client " + form.ClientSize + ", horizontal " + form.HorizontalScroll.Visible);
+            if (form.VerticalScroll.Visible) {
+                form.AutoScrollPosition = new Point(0, form.VerticalScroll.Maximum);
+            }
+            foreach (Control control in form.Controls)
+                if ((control is Button || control is CheckBox) && control != Field<Button>(form, "details"))
+                    Check(form.ClientRectangle.Contains(control.Bounds), "control out of viewport: " + control.Text);
+            if (i == 2 || i == 3) {
+                Click(expand);
+                form.PerformLayout();
+                Check(area.Contains(form.Bounds), "toggle escaped working area");
+                if (i == 2) {
+                    Check(history.Height > 0, "expanded history has usable height");
+                    width = form.Width;
+                } else {
+                    Check(history.Height == 0, "collapsed history released its height");
+                    width = form.Width;
+                }
+            }
+        }
+        // Limit only the owned form's working area, independent of the test host's display.
+        Rectangle shortArea = new Rectangle(area.Left, area.Top, area.Width, Math.Min(480, area.Height));
+        MethodInfo layout = form.GetType().GetMethod("LayoutSummaryIn", Private);
+        Apply(form, longState);
+        layout.Invoke(form, new object[] { shortArea });
+        form.PerformLayout();
+        Check(shortArea.Contains(form.Bounds), "compact frame fits the short working area");
+        Check(form.Width == width && !form.HorizontalScroll.Visible, "short viewport keeps the outer width");
+        Check(form.VerticalScroll.Visible, "short viewport exposes the vertical scrollbar");
+        form.AutoScrollPosition = new Point(0, form.VerticalScroll.Maximum);
+        Check(form.AutoScrollPosition.Y < 0, "short viewport actually scrolled");
+        foreach (Control control in form.Controls)
+            if ((control is Button || control is CheckBox) && control != Field<Button>(form, "details"))
+                Check(form.ClientRectangle.Contains(control.Bounds), "short display can reach " + control.Text);
+        layout.Invoke(form, new object[] { shortArea });
+        Check(form.Width == width && form.AutoScrollPosition.Y < 0 &&
+            form.ClientRectangle.Contains(expand.Bounds), "layout preserves the scrolled viewport and width");
+        Click(expand);
+        layout.Invoke(form, new object[] { shortArea });
+        form.PerformLayout();
+        form.AutoScrollPosition = new Point(0, form.VerticalScroll.Maximum);
+        Check(shortArea.Contains(form.Bounds) && !form.HorizontalScroll.Visible &&
+            history.Height > 0 && form.ClientRectangle.Contains(history.Bounds),
+            "short expanded viewport can reach the history");
+        Click(expand);
+        layout.Invoke(form, new object[] { shortArea });
+        Check(shortArea.Contains(form.Bounds) && history.Height == 0 && !form.HorizontalScroll.Visible,
+            "short collapsed viewport fits the work area");
+    }
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr left, IntPtr right);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+
+    static void NativeDpi(Form form) {
+        IntPtr hwnd = form.Handle;
+        uint nativeDpi, monitorX, monitorY;
+        try {
+            nativeDpi = GetDpiForWindow(hwnd);
+            Check(GetDpiForMonitor(MonitorFromWindow(hwnd, 2), 0, out monitorX, out monitorY) == 0 &&
+                nativeDpi == monitorX, "hidden owned HWND reports the effective monitor DPI");
+            Check(AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwnd), new IntPtr(-4)),
+                "owned single-chat HWND is per-monitor aware v2");
+        } catch (EntryPointNotFoundException) {
+            // Legacy Windows uses the supported system/per-monitor fallback.
+            return;
+        }
+        Check(form.Font.Unit == GraphicsUnit.Pixel && form.Font.Size == 13F * nativeDpi / 96 &&
+            Field<Button>(form, "expand").Height == (int)((34 * nativeDpi + 48) / 96),
+            "native handle scales fonts and geometry exactly once");
+        var state = Snapshot(Host("NATIVE_DPI", "returned", "SIMULATED_NATIVE_DPI"));
+        state["displayMode"] = "desktop";
+        int width = form.Width;
+        for (int i = 0; i < 4; i++) {
+            Apply(form, state);
+            Click(Field<Button>(form, "expand"));
+            Check(form.Width == width && Screen.FromControl(form).WorkingArea.Contains(form.Bounds),
+                "actual native DPI preserves width and work-area bounds at transition " + i);
+        }
+    }
     static void Run(string name, Action<Form> action) {
         Errors = new List<string>();
         Form form = null;
@@ -359,7 +785,16 @@ internal static class Probe {
     }
     [STAThread] static void Main(string[] args) {
         Console.OutputEncoding = new UTF8Encoding(false);
+        bool nativeDpi = args.Length > 1 && args[1] == "native-dpi";
+        if (nativeDpi) AgentStatusWindow.EnableNativeDpi();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         English = args[0] == "en";
+        if (nativeDpi) {
+            Run("native-dpi", NativeDpi);
+            return;
+        }
+        Run("bridge-inputs", BridgeInputs);
         Run("terminal-groups", Groups);
         Run("source-identities", Identities);
         Run("host-scope-identities", HostScopes);
@@ -369,6 +804,12 @@ internal static class Probe {
         Run("close-path", ClosePath);
         Run("layout-normal", delegate(Form form) { Layout(form, false); });
         Run("layout-controlled-150-percent", delegate(Form form) { Layout(form, true); });
+        Run("hook-terminal-groups", HookGroups);
+        Run("hook-capacity-and-clear", HookCapacity);
+        Run("layout-native-refresh", NativeRefreshLayout);
+        Run("approved-desktop", ApprovedDesktop);
+        Run("desktop-actions", DesktopActions);
+        Run("copy-and-row-identity", CopyAndRows);
     }
 }
 `;
@@ -411,10 +852,20 @@ test("single-window controls filter SIMULATED snapshots and close hidden owned f
           encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 256 * 1024
         });
         assert.equal(run.status, 0, run.error?.message ?? run.stderr);
-        const results = run.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+        const outputLines = run.stdout.trim().split(/\r?\n/);
+        assert.equal(outputLines.filter(line => line === 'ATC_WINDOW_USER_CLOSED_V1').length, 1);
+        const results = outputLines.filter(line => line !== 'ATC_WINDOW_USER_CLOSED_V1').map(line => JSON.parse(line));
         assert.deepEqual(results.map(result => result.scenario), scenarios);
         for (const result of results)
           await t.test(result.scenario, () => assert.deepEqual(result.errors, []));
+        await t.test("native-dpi", () => {
+          const run = spawnSync(executable, [language, "native-dpi"], {
+            env: { ...process.env, ATC_UI_LANGUAGE: language },
+            encoding: "utf8", windowsHide: true, timeout: 10000
+          });
+          assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+          assert.deepEqual(JSON.parse(run.stdout), { scenario: "native-dpi", errors: [] });
+        });
       });
     }
   } finally {

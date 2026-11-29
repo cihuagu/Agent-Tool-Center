@@ -38,6 +38,7 @@ function session(t, directory, threadId = THREAD) {
   const value = createDesktopChatSession({
     threadId,
     modeStateDirectory: directory,
+    reportBridge: () => {},
     clientFactory: () => ({
       async connect() {},
       async listTools() { return { tools: TOOLS.map(name => ({ name })) }; },
@@ -174,6 +175,7 @@ test("independent Node processes read and update the same chat record with mocke
     const session = createDesktopChatSession({
       threadId: ${JSON.stringify(THREAD)},
       modeStateDirectory: ${JSON.stringify(w.directory)},
+      reportBridge: () => {},
       clientFactory: () => { throw Error("MCP must remain lazy"); },
       transportFactory: () => { throw Error("No real session"); }
     });
@@ -267,6 +269,7 @@ test("trusted directory injection rejects paths escaping project .cache before f
       const value = createDesktopChatSession({
         threadId: THREAD,
         modeStateDirectory: directory,
+        reportBridge: () => {},
         clientFactory: () => { forwarded = true; throw Error(SECRET); },
         transportFactory: () => { forwarded = true; throw Error(SECRET); }
       });
