@@ -9,22 +9,26 @@ import {once} from 'node:events';
 import {pathToFileURL} from 'node:url';
 import {endpointFor,requestManager} from '../src/multi-chat-manager.mjs';
 import {launchManager} from '../src/launch-multi-chat-manager.mjs';
-const evidence=path.resolve('.cache/lifecycle-recovery-20261117-task1-a1/handshake-order');
+import {shortMirrorRoot,socketBudget} from './fixtures/standalone-paths.mjs';
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn){for(let i=0;i<300;i++){if(await fn())return;await delay(10);}throw Error('fixture barrier deadline');}
 async function control(address,op){await new Promise((resolve,reject)=>{const s=net.createConnection(address);s.on('error',reject);s.on('connect',()=>s.end(op+'\n'));s.on('data',()=>{});s.on('close',resolve);});}
-for(const mode of ['early','timeout','send-error','send-throw','legacy','unconfirmed','delayed-error','shown'])test(`real product entry simulated callback order: ${mode}`,async()=>{
- const root=path.join(evidence,'owned-'+randomUUID());await mkdir(path.join(root,'src'),{recursive:true});
+for(const mode of ['early','timeout','send-error','send-throw','legacy','unconfirmed','delayed-error','shown'])test(`real product entry simulated callback order: ${mode}`,async t=>{
+ const root=await shortMirrorRoot(path.resolve('.'));
+ const address=endpointFor(root), ipc=process.platform==='win32'?`\\\\.\\pipe\\atc-order-${randomUUID()}`:path.join(root,'control.sock');
+ const budget=socketBudget(process.platform,[address,ipc]);
+ if(!budget.safe){t.skip(budget.reason);return;}
+ await mkdir(path.join(root,'src'));
  for(const name of ['multi-chat-manager.mjs','multi-chat-state.mjs','bridge-state.mjs','adoption-projection.mjs'])await copyFile(path.resolve('src',name),path.join(root,'src',name));
  const original=await readFile('src/multi-chat-manager.mjs');const mirror=await readFile(path.join(root,'src/multi-chat-manager.mjs'));
  assert.deepEqual(mirror,original);console.log('mirror SHA',createHash('sha256').update(mirror).digest('hex'));
  await writeFile(path.join(root,'src/status-window.mjs'),'export const createNativeRenderer = options => globalThis.orderRenderer(options);\n');
- const address=endpointFor(root), ipc=process.platform==='win32'?`\\\\.\\pipe\\atc-order-${randomUUID()}`:path.join(root,'control.sock');
  const log=path.join(root,'events.log');await writeFile(log,'');let child,exitPromise,forced=false;
  const events=()=>readFile(log,'utf8');
  let legacy;const legacySockets=new Set(),legacyCalls=[];
  try{
   if(mode==='legacy'){
+   await mkdir(path.join(root,'.cache'));
    legacy=net.createServer(socket=>{
     legacySockets.add(socket);socket.on('close',()=>legacySockets.delete(socket));socket.on('error',()=>{});
     socket.once('data',data=>{const op=JSON.parse(data).op;legacyCalls.push(op);
