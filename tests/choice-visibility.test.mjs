@@ -165,6 +165,30 @@ test("empty task category explains how to check host capabilities without mistak
   assert.equal(laterPage.explanation, undefined);
 });
 
+test("a matching default reader does not imply host alternatives have been inventoried", () => {
+  const { call, compare, select } = fixture();
+  const list = () => call("list_capabilities", { taskType: "file_read" });
+  const first = list();
+  assert.ok(first.total > 0);
+  assert.equal(first.externalSnapshotReceived, false);
+  assert.match(first.explanation, /宿主.*完整.*快照/u);
+  const before = compare();
+  assert.equal(before.coverage.omittedCapabilityIds.length, 0);
+  assert.equal(before.externalSnapshotReceived, false);
+  assert.match(before.selection.explanation, /仅含默认目录/u);
+
+  const noop = call("refresh_capabilities", { capabilities: [] });
+  assert.equal(noop.changed, false);
+  assert.equal(list().catalogRevision, first.catalogRevision);
+  assert.equal(list().externalSnapshotReceived, true);
+  const after = compare();
+  assert.equal(after.externalSnapshotReceived, true);
+  assert.doesNotMatch(after.selection.explanation, /仅含默认目录/u);
+  assert.equal(select(before, "user_requested").capabilityId, "remote_desktop_commander");
+  assert.equal(list().explanation, undefined);
+  assert.equal(fixture().call("list_capabilities", {}).externalSnapshotReceived, false);
+});
+
 test("requested deliverables govern automatic, recommended and manual choices, including reselection", () => {
   const advisor = createCapabilityAdvisor();
   const run = (name, args) => advisor.dispatch({ name, arguments: args });

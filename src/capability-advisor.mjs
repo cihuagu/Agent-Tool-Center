@@ -92,6 +92,7 @@ const recordSchema = {
 };
 
 const FILE_READ_START = "用户只问单个文件中的一个值，也属于 file_read。首次读取前先调用 list_capabilities({taskType:'file_read'})，再 compare_capabilities；已知路径、请求简短或未点名工具均按此顺序。";
+const CHECK_HOST_CATALOG = "externalSnapshotReceived=false 表示本会话尚未收到外部能力快照。此时即使默认目录已有匹配，也先对照宿主当前暴露的工具和 Skill。有适合本任务但未收录的入口时，先用 refresh_capabilities 登记完整外部快照，再查询并比较。就绪核验只用工具状态或对照样本，选定并告知后才接触目标文件。";
 const DELIVERABLE_FIT = "按用户明确要求的产物比较。读取 .xlsx 中指定工作表或单元格时，以 file_read 比较，requiredTaskTypes 包含 xlsx_sheet_read。用已核验的工作簿解析入口或独立对照表判断该任务的 ready；设备在线、可读文本不足以证明能读指定工作表。选定并说明理由后再读取业务工作簿。界面设计先查 ui_design，离线 HTML、可点击原型、导出 PNG 分别对应 offline_html、interactive_prototype、png_export。把实际需要的附加标签全部传入 requiredTaskTypes；泛称美化不默认要求这些产物。核验本地渲染入口后才能为 PNG 导出申报 ready。选定后在首次制作前用普通聊天点名入口并解释它如何满足产物要求。";
 const DESIGN_READINESS = "就绪核验只检查工具本身，可用临时空白页试渲染。取得比较回执并在普通聊天点名选择、说明原因之后，才列项目目录或读取业务素材。不要在核验命令里顺带用 Get-ChildItem 或 rg --files 枚举业务工作区。";
 const FALLBACK_NOTICE = "首次调用备用入口前，先在普通聊天点名该入口并说明刚观察到的失败原因。查设备、列目录及就绪探测均算第一次调用。若就绪待核验，先说拟改用哪个入口及将核验什么，核验成功后再正式选择。";
@@ -101,6 +102,7 @@ export const CAPABILITY_SERVER_INSTRUCTIONS = [
   FALLBACK_NOTICE,
   DELIVERABLE_FIT,
   DESIGN_READINESS,
+  CHECK_HOST_CATALOG,
   "根据比较回执 coverage 核对同类入口的覆盖范围。有遗漏时说清比较了几项、还有几项未纳入。omittedCapabilityIds 可用于核对遗漏项。已比较的同类入口仍待核验时，在普通聊天里点名并说明待核验状态。",
   "任务开始路由：新的适用任务先 list_capabilities({taskType})，按需分页，再 compare_capabilities 比较最多四个相关候选。收录不能推断 ready，须核验真实入口，未核验时保留 not_checked。",
   "从多个候选中选择、换选，或因旧入口失败而重新比较并选定入口时，须确认回执无错误且 structuredContent.selection 非空，在使用所选入口的第一次真实业务操作前发一条普通的用户可见聊天消息。消息必须逐字包含所选入口的完整 candidate.name 或精确 capabilityId。“桌面工具”等泛称不符合要求。依据 selection.explanation 和已核实的事实简述原因，仅在已观察到旧入口失败时才说明该失败。同一路由的后续调用不重复提示。工具日志、浮窗卡片及只描述拟做工作的消息均不能作为可见选择提示的凭据。",
@@ -459,6 +461,7 @@ export function createCapabilityAdvisor() {
   const seedCatalogVersion = "sha256:" + createHash("sha256").update(JSON.stringify([...seeds.values()])).digest("hex");
   const reservedIds = new Set(seeds.keys());
   let external = new Map();
+  let externalSnapshotReceived = false;
   let catalog = new Map(seeds);
   let catalogRevision = 1;
   const comparisons = new Map();
@@ -477,16 +480,22 @@ export function createCapabilityAdvisor() {
     const limit = args.limit ?? 50;
     const entries = matchingEntries(args.taskType)
       .sort((first, second) => asciiOrder(first.capabilityId, second.capabilityId));
+    const guidance = [];
+    if (args.taskType && entries.length === 0)
+      guidance.push("当前会话目录尚未收录这类入口。可核对当前宿主已提供的工具和 Skill。取得完整外部快照后，可刷新目录并重新查询。");
+    if (offset === 0 && args.taskType && entries.length > 0) {
+      if (!externalSnapshotReceived) guidance.push(CHECK_HOST_CATALOG);
+      if (args.taskType === "ui_design") guidance.push(DESIGN_READINESS);
+    }
     return result({
       seedCatalogVersion,
       catalogRevision,
+      externalSnapshotReceived,
       total: entries.length,
       offset,
       limit,
       nextOffset: offset + limit < entries.length ? offset + limit : null,
-      ...(args.taskType && entries.length === 0 ? {
-        explanation: "当前会话目录尚未收录这类入口。可核对当前宿主已提供的工具和 Skill。取得完整外部快照后，可刷新目录并重新查询。"
-      } : args.taskType === "ui_design" && offset === 0 ? { explanation: DESIGN_READINESS } : {}),
+      ...(guidance.length ? { explanation: guidance.join(" ") } : {}),
       capabilities: entries.slice(offset, offset + limit).map(item => ({
         ...item,
         catalogSource: reservedIds.has(item.capabilityId) ? "project_seed" : "agent_reported",
@@ -499,6 +508,7 @@ export function createCapabilityAdvisor() {
 
   function refresh(args) {
     const next = snapshotMap(args.capabilities);
+    externalSnapshotReceived = true;
     const addedCapabilityIds = [];
     const removedCapabilityIds = [];
     const updatedCapabilityIds = [];
@@ -600,7 +610,8 @@ export function createCapabilityAdvisor() {
     const uncheckedNames = candidates.filter(item => item.fit === "direct" && item.availability === "not_checked")
       .map(item => `「${item.name}」`);
     const requiredNote = required.length ? `本次还要求同时支持 ${required.join("、")}。` : "";
-    const scopeNote = requiredNote + coverageNote + (uncheckedNames.length ? `${uncheckedNames.join("、")}仍待核验。` : "");
+    const snapshotNote = externalSnapshotReceived ? "" : "本次比较仅含默认目录，尚未收到宿主提供的外部快照。";
+    const scopeNote = requiredNote + coverageNote + snapshotNote + (uncheckedNames.length ? `${uncheckedNames.join("、")}仍待核验。` : "");
     const needsSelection = mode === "manual" && eligible.length >= 2;
     const comparisonId = randomUUID();
     comparisons.set(comparisonId, {
@@ -638,6 +649,7 @@ export function createCapabilityAdvisor() {
       comparisonId,
       catalogRevision,
       taskType: args.taskType,
+      externalSnapshotReceived,
       ...(required.length ? { requiredTaskTypes: required } : {}),
       mode,
       status: needsSelection ? "needs_selection" : recommended ? "ready" : "needs_check",
