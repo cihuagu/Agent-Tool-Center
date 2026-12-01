@@ -251,7 +251,7 @@ export function createManager({
           // waiting. Never hold the shared queue for the next cleanup timeout.
           let timer, abort;
           const stopped = new Promise(resolve => {
-            abort = () => resolve(false);
+            abort = () => resolve(null);
             signal.addEventListener('abort', abort, {once:true});
             timer = setTimeout(abort, Math.max(1, message.deadline-Date.now()));
           });
@@ -264,7 +264,8 @@ export function createManager({
           });
           try { reclaimed = await Promise.race([receipt, stopped]); }
           finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
-          if (cancelled()) return null;
+          // A fired deadline stops the caller even if the wall clock still reads slightly early.
+          if (reclaimed === null || cancelled()) return null;
           if (!reclaimed) continue;
           singleWindows.delete(id);
           break;

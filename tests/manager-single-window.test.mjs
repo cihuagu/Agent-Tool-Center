@@ -219,8 +219,15 @@ for (const mode of ['confirmed','failed','unknown','hung']) test('late reclaim r
       last={id,at};
       await f.request({op:'bridge',report:report({threadId:id,startedAt:at,sentAt:at})});
       assert.equal((await f.request(show({threadId:id}))).shown,true);
-      if(i===0) {first.onUserClose();while(!release)await delay(2);await delay(25);
-        assert.equal(JSON.parse(await readFile(path.join(directory,id+'.json'),'utf8')).hidden,true);}
+      if(i===0) {
+        first.onUserClose();
+        while(!release)await delay(2);
+        const preference=path.join(directory,id+'.json'),until=performance.now()+1000;
+        while(!JSON.parse(await readFile(preference,'utf8')).hidden){
+          assert.ok(performance.now()<until,'user-close preference is persisted');
+          await delay(5);
+        }
+      }
       now=new Date(now.getTime()+300001);
     }
     const newcomer=randomUUID(),at=now.toISOString();
@@ -488,13 +495,19 @@ for(const closeMode of ['confirmed','failed','hung','unknown'])test('mandatory c
     assert.equal(outcome?.cleanupFailed,closeMode!=='confirmed');
   }
 });
-for(const cancellation of ['abort','deadline'])test('allocation queue stops hung reclamation on '+cancellation,async t=>{
+for(const cancellation of ['abort','deadline','early deadline callback'])test('allocation queue stops hung reclamation on '+cancellation,async t=>{
   const directory=await mkdtemp(new URL('task2-queue-',cache));
   let source=await readFile(process.env.ATC_OWNED_QUEUE_SOURCE ?? new URL('../src/multi-chat-manager.mjs',import.meta.url),'utf8');
   // Scheduling control wraps real reclaim, without changing eligibility or cleanup.
   const anchor='candidate.session.reclaim()';
   assert.equal(source.split(anchor).length,2);
   source=source.replace(anchor,'globalThis.__atcOwnedReclaim(candidate.session,id)');
+  if(cancellation==='early deadline callback'){
+    // Fire the timer while the wall clock still precedes the absolute deadline.
+    const schedule='timer = setTimeout(abort, Math.max(1, message.deadline-Date.now()));';
+    assert.ok(source.includes(schedule));
+    source=source.replace(schedule,'globalThis.__atcOwnedDeadline=abort; '+schedule);
+  }
   for(const name of ['multi-chat-state.mjs','bridge-state.mjs','adoption-projection.mjs','status-window.mjs'])
     source=source.replaceAll("'./"+name+"'",JSON.stringify(new URL('../src/'+name,import.meta.url).href));
   const entry=path.join(directory,'manager.mjs');await writeFile(entry,source);
@@ -542,13 +555,15 @@ for(const cancellation of ['abort','deadline'])test('allocation queue stops hung
     const newcomer=randomUUID();
     await f.request({op:'bridge',report:report({threadId:newcomer,startedAt:at,sentAt:at})});
     const abort=new AbortController(),began=Date.now();
-    const pending=requestManager(show({threadId:newcomer,deadline:Date.now()+300}),
+    const pending=requestManager(show({threadId:newcomer,deadline:Date.now()+(cancellation==='early deadline callback'?1500:300)}),
       {endpoint:f.endpoint,timeoutMs:600,signal:abort.signal}).then(value=>({value}),error=>({error:error.message}));
     for(let n=0;n<100 && !scanned.length;n++)await delay(2);
     assert.equal(scanned.length,1);
     assert.equal(typeof releases[0],'function');
     assert.equal(typeof releases[1],'function','second idle candidate also owns a hung close');
-    if(cancellation==='abort')abort.abort();else await delay(320);
+    if(cancellation==='abort')abort.abort();
+    else if(cancellation==='early deadline callback')globalThis.__atcOwnedDeadline();
+    else await delay(320);
     const later=requestManager(show({threadId:ids[15],sequence:2,deadline:Date.now()+800}),
       {endpoint:f.endpoint,timeoutMs:1000}).then(value=>({value}),error=>({error:error.message}));
     const result=await later;
@@ -567,6 +582,7 @@ for(const cancellation of ['abort','deadline'])test('allocation queue stops hung
     for(const release of releases)release?.({cleanupFailed:true});
     console.log('QUEUE_CLEANUP '+cancellation+' '+JSON.stringify(await f.manager.close()));
     delete globalThis.__atcOwnedReclaim;
+    delete globalThis.__atcOwnedDeadline;
   }
 });
 
