@@ -93,6 +93,7 @@ const recordSchema = {
 
 const FILE_READ_START = "用户只问单个文件中的一个值，也属于 file_read。首次读取前先调用 list_capabilities({taskType:'file_read'})，再 compare_capabilities；已知路径、请求简短或未点名工具均按此顺序。";
 const CHECK_HOST_CATALOG = "externalSnapshotReceived=false 表示本会话尚未收到外部能力快照。此时即使默认目录已有匹配，也先对照宿主当前暴露的工具和 Skill。有适合本任务但未收录的入口时，先用 refresh_capabilities 登记完整外部快照，再查询并比较。就绪核验只用工具状态或对照样本，选定并告知后才接触目标文件。";
+const EXTERNAL_READINESS = "外部候选的 availability 必须与本会话快照一致。核验后状态有变化时，先用 refresh_capabilities 提交保留其他条目的完整快照，再重新比较。";
 const DELIVERABLE_FIT = "按用户明确要求的产物比较。读取 .xlsx 中指定工作表或单元格时，以 file_read 比较，requiredTaskTypes 包含 xlsx_sheet_read。用已核验的工作簿解析入口或独立对照表判断该任务的 ready；设备在线、可读文本不足以证明能读指定工作表。选定并说明理由后再读取业务工作簿。界面设计先查 ui_design，离线 HTML、可点击原型、导出 PNG 分别对应 offline_html、interactive_prototype、png_export。把实际需要的附加标签全部传入 requiredTaskTypes；泛称美化不默认要求这些产物。核验本地渲染入口后才能为 PNG 导出申报 ready。选定后在首次制作前用普通聊天点名入口并解释它如何满足产物要求。";
 const DESIGN_READINESS = "就绪核验只检查工具本身，可用临时空白页试渲染。取得比较回执并在普通聊天点名选择、说明原因之后，才列项目目录或读取业务素材。不要在核验命令里顺带用 Get-ChildItem 或 rg --files 枚举业务工作区。";
 const FALLBACK_NOTICE = "首次调用备用入口前，先在普通聊天点名该入口并说明刚观察到的失败原因。查设备、列目录及就绪探测均算第一次调用。若就绪待核验，先说拟改用哪个入口及将核验什么，核验成功后再正式选择。";
@@ -103,6 +104,7 @@ export const CAPABILITY_SERVER_INSTRUCTIONS = [
   DELIVERABLE_FIT,
   DESIGN_READINESS,
   CHECK_HOST_CATALOG,
+  EXTERNAL_READINESS,
   "根据比较回执 coverage 核对同类入口的覆盖范围。有遗漏时说清比较了几项、还有几项未纳入。omittedCapabilityIds 可用于核对遗漏项。已比较的同类入口仍待核验时，在普通聊天里点名并说明待核验状态。",
   "任务开始路由：新的适用任务先 list_capabilities({taskType})，按需分页，再 compare_capabilities 比较最多四个相关候选。收录不能推断 ready，须核验真实入口，未核验时保留 not_checked。",
   "从多个候选中选择、换选，或因旧入口失败而重新比较并选定入口时，须确认回执无错误且 structuredContent.selection 非空，在使用所选入口的第一次真实业务操作前发一条普通的用户可见聊天消息。消息必须逐字包含所选入口的完整 candidate.name 或精确 capabilityId。“桌面工具”等泛称不符合要求。依据 selection.explanation 和已核实的事实简述原因，仅在已观察到旧入口失败时才说明该失败。同一路由的后续调用不重复提示。工具日志、浮窗卡片及只描述拟做工作的消息均不能作为可见选择提示的凭据。",
@@ -175,7 +177,7 @@ export const CAPABILITY_ADVISOR_TOOLS = [
   },
   {
     name: "compare_capabilities",
-    description: DELIVERABLE_FIT + " 按类型比较最多四个相关候选，按实际核验情况申报可用性。多个候选或因旧入口失败而重新比较时，确认回执无错误且有 selection 后，在首次真实业务操作前发一条普通的用户可见聊天消息，逐字写出所选入口的完整 candidate.name 或精确 capabilityId，依据 selection.explanation 和已核实的事实简述原因。目录名只作标签，不安全时用 capabilityId。needs_selection 和 needs_check 不得宣布已选。路由建议不执行、探测或授权，也不是质量排名。",
+    description: DELIVERABLE_FIT + EXTERNAL_READINESS + " 按类型比较最多四个相关候选，按实际核验情况申报可用性。多个候选或因旧入口失败而重新比较时，确认回执无错误且有 selection 后，在首次真实业务操作前发一条普通的用户可见聊天消息，逐字写出所选入口的完整 candidate.name 或精确 capabilityId，依据 selection.explanation 和已核实的事实简述原因。目录名只作标签，不安全时用 capabilityId。needs_selection 和 needs_check 不得宣布已选。路由建议不执行、探测或授权，也不是质量排名。",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -381,7 +383,7 @@ function validList(args) {
       (Number.isInteger(args.limit) && args.limit >= 1 && args.limit <= 50));
 }
 
-function validCompare(args, catalog, reservedIds) {
+function validCompare(args, catalog) {
   if (!strictObject(args, ["taskType", "candidates"], ["mode", "requiredTaskTypes"]) ||
       (Object.hasOwn(args, "mode") && !MODES.includes(args.mode)) ||
       !isSafeId(args.taskType) || !Array.isArray(args.candidates) ||
@@ -397,8 +399,7 @@ function validCompare(args, catalog, reservedIds) {
         !isSafeId(item.capabilityId) || !catalog.has(item.capabilityId) ||
         !AVAILABILITY.includes(item.availability) || seen.has(item.capabilityId)) return false;
     const entry = catalog.get(item.capabilityId);
-    if ((!reservedIds.has(item.capabilityId) && entry.availability !== item.availability) ||
-        (entry.execution.type === "instruction_only" && item.availability === "ready")) return false;
+    if (entry.execution.type === "instruction_only" && item.availability === "ready") return false;
     seen.add(item.capabilityId);
     return true;
   });
@@ -565,6 +566,9 @@ export function createCapabilityAdvisor() {
   }
 
   function compare(args) {
+    if (args.candidates.some(({ capabilityId, availability }) =>
+      external.has(capabilityId) && external.get(capabilityId).availability !== availability))
+      return failure(400, EXTERNAL_READINESS);
     const mode = args.mode ?? "auto";
     const required = args.requiredTaskTypes ?? [];
     const candidates = args.candidates.map(item => {
@@ -783,7 +787,7 @@ export function createCapabilityAdvisor() {
       const args = rawParams.arguments;
       if (rawParams.name === "list_capabilities" && validList(args)) return list(args);
       if (rawParams.name === "refresh_capabilities" && validSnapshot(args, reservedIds)) return refresh(args);
-      if (rawParams.name === "compare_capabilities" && validCompare(args, catalog, reservedIds)) return compare(args);
+      if (rawParams.name === "compare_capabilities" && validCompare(args, catalog)) return compare(args);
       if (rawParams.name === "select_capability" && validSelect(args)) return select(args);
       if (rawParams.name === "report_capability_use" && validReport(args)) return report(args);
       if (rawParams.name === "report_capability_use" && strictObject(args, ["selectionId", "feedback"])) return recordFeedback(args);

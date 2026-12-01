@@ -189,6 +189,25 @@ test("a matching default reader does not imply host alternatives have been inven
   assert.equal(fixture().call("list_capabilities", {}).externalSnapshotReceived, false);
 });
 
+test("a newly verified external reader gets a specific recovery instruction before selection", () => {
+  const advisor = createCapabilityAdvisor();
+  const run = (name, args) => advisor.dispatch({ name, arguments: args });
+  const reader = { capabilityId: "sheet_reader", name: "Workbook Reader", kind: "plugin",
+    sourceId: "sheet_reader", taskTypes: ["file_read", "xlsx_sheet_read"], availability: "not_checked",
+    execution: { type: "host_tool", id: "sheet_reader" } };
+  const refresh = availability => run("refresh_capabilities", { capabilities: [{ ...reader, availability }] });
+  const compare = () => run("compare_capabilities", { taskType: "file_read", requiredTaskTypes: ["xlsx_sheet_read"],
+    candidates: [{ capabilityId: reader.capabilityId, availability: "ready" }] });
+  assert.equal(refresh("not_checked").isError, false);
+  const rejected = compare();
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected.structuredContent.status, 400);
+  assert.match(rejected.structuredContent.error, /availability.*refresh_capabilities.*完整.*重新比较/u);
+  assert.equal(rejected.structuredContent.selection, undefined);
+  assert.equal(refresh("ready").isError, false);
+  assert.equal(compare().structuredContent.selection.capabilityId, reader.capabilityId);
+});
+
 test("requested deliverables govern automatic, recommended and manual choices, including reselection", () => {
   const advisor = createCapabilityAdvisor();
   const run = (name, args) => advisor.dispatch({ name, arguments: args });
